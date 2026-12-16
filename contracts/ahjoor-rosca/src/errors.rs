@@ -371,6 +371,10 @@ pub enum ExtError3 {
     ContributionAmountOverflow = 190,
     /// A contribution amount change is already scheduled for the next cycle.
     ContributionAmountChangePending = 191,
+    // ── Payout Escrow Routing (#1124) ────────────────────────────────────────
+    /// The escrow target is invalid (deadline not in the future or the
+    /// contract itself was used as seller/arbiter).
+    InvalidPayoutEscrowTarget = 187,
 }
 
 /// Extension error codes 183+ — overflow from ExtError3 (50-variant limit).

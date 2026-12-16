@@ -49,6 +49,7 @@ mod join_requests;
 mod keeper_bounty;
 mod metadata;
 mod obligations;
+mod payout_escrow;
 mod payout_split;
 mod penalty_waiver;
 mod reputation;
@@ -4605,6 +4606,37 @@ impl AhjoorContract {
         proposal_id
     }
 
+    /// Open a `ChangeContributionAmount` proposal. If passed, `new_amount`
+    /// takes effect from the next cycle only.
+    pub fn propose_contribution_change(
+        env: Env,
+        proposer: Address,
+        new_amount: i128,
+        voting_duration: u64,
+    ) -> u32 {
+        internals::check_not_paused(&env);
+        proposer.require_auth();
+        Self::create_proposal_internal(
+            &env,
+            proposer.clone(),
+            ProposalType::ChangeContributionAmount,
+            String::from_str(&env, "Change contribution amount"),
+            proposer,
+            voting_duration,
+            Some(new_amount),
+        )
+    }
+
+    /// Alias for `propose_contribution_change`.
+    pub fn propose_amount_change(
+        env: Env,
+        proposer: Address,
+        new_amount: i128,
+        voting_duration: u64,
+    ) -> u32 {
+        Self::propose_contribution_change(env, proposer, new_amount, voting_duration)
+    }
+
     pub fn create_proposal(
         env: Env,
         creator: Address,
@@ -4667,6 +4699,10 @@ impl AhjoorContract {
                     panic_with_error!(&env, ExtError3::InvalidNoConfidenceNominee);
                 }
             }
+            ProposalType::ChangeContributionAmount => match execution_data {
+                Some(amount) => contribution_amount::validate(&env, amount),
+                None => panic_with_error!(&env, ExtError3::InvalidContributionAmount),
+            },
             _ => {}
         }
 
@@ -4883,6 +4919,87 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .get(&DataKey5::PayoutBeneficiary(member))
+    }
+
+    /// Admin: configure the ahjoor-escrow contract used to route payouts.
+    pub fn set_escrow_contract(env: Env, admin: Address, escrow_contract: Address) {
+        internals::check_not_paused(&env);
+        admin.require_auth();
+
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic_with_error!(&env, ExtError::OnlyAdminAllowed);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey5::EscrowContract, &escrow_contract);
+        events::emit_escrow_contract_set(&env, escrow_contract);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Alias for `set_escrow_contract`.
+    pub fn set_payout_escrow_contract(env: Env, admin: Address, escrow_contract: Address) {
+        Self::set_escrow_contract(env, admin, escrow_contract);
+    }
+
+    /// View: the configured ahjoor-escrow contract, if any.
+    pub fn get_escrow_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey5::EscrowContract)
+    }
+
+    /// Route `member`'s upcoming payout into an ahjoor-escrow agreement with
+    /// `seller` and `arbiter`, expiring at `deadline`. The target applies to
+    /// the next payout only.
+    pub fn set_payout_escrow_target(
+        env: Env,
+        _group_id: u32,
+        member: Address,
+        seller: Address,
+        arbiter: Address,
+        deadline: u64,
+    ) {
+        internals::check_not_paused(&env);
+        member.require_auth();
+        Self::check_beneficiary_change_allowed(&env, &member);
+
+        let target = PayoutEscrowTarget {
+            seller: seller.clone(),
+            arbiter: arbiter.clone(),
+            deadline,
+        };
+        payout_escrow::set_target(&env, &member, &target);
+        events::emit_payout_escrow_target_set(&env, member, seller, arbiter, deadline);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Remove `member`'s pending payout escrow target.
+    pub fn clear_payout_escrow_target(env: Env, member: Address) {
+        internals::check_not_paused(&env);
+        member.require_auth();
+        Self::check_beneficiary_change_allowed(&env, &member);
+
+        payout_escrow::clear_target(&env, &member);
+        events::emit_payout_escrow_target_cleared(&env, member);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// View: `member`'s pending payout escrow target, if any.
+    pub fn get_payout_escrow_target(env: Env, member: Address) -> Option<PayoutEscrowTarget> {
+        payout_escrow::get_target(&env, &member)
     }
 
     /// Split `member`'s payouts across multiple addresses by basis points.
@@ -13896,6 +14013,7 @@ mod test_waitlist;
 mod test_voluntary_exit;
 mod test_prepay;
 mod test_payout_beneficiary;
+mod test_payout_escrow;
 mod test_payout_splits;
 mod test_charter;
 mod test_succession;

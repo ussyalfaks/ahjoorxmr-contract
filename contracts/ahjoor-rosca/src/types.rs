@@ -552,6 +552,24 @@ pub enum DataKey5 {
     // ── Contribution Amount Governance (#1127) ────────────────────────────────
     /// PendingContributionChange — amount scheduled for a future cycle.
     PendingContributionChange,
+
+    // ── Payout Escrow Routing (#1124) ─────────────────────────────────────────
+    /// Address — the ahjoor-escrow contract used for payout escrow routing.
+    EscrowContract,
+    /// PayoutEscrowTarget — member → pending escrow target for their payout.
+    PayoutEscrowTarget(Address),
+}
+
+// ── Payout Escrow Routing ─────────────────────────────────────────────────────
+
+/// A member's request to route their next ROSCA payout into an escrow
+/// agreement with `seller` and `arbiter` by `deadline`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutEscrowTarget {
+    pub seller: Address,
+    pub arbiter: Address,
+    pub deadline: u64,
 }
 
 // ── Contribution Amount Governance ───────────────────────────────────────────

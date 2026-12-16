@@ -1720,7 +1720,8 @@ impl AhjoorPaymentsContract {
     /// Pay a reusable request, creating a normal escrow payment linked to it.
     pub fn pay_request(env: Env, customer: Address, request_id: u32) -> u32 {
         Self::require_not_paused(&env);
-        customer.require_auth();
+        // `customer.require_auth()` is enforced by `create_payment_internal`
+        // below; calling it here too fails with "frame is already authorized".
 
         let request_key = DataKey3::PaymentRequest(request_id);
         let mut request: ReusablePaymentRequest = env

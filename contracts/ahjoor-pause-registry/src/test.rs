@@ -28,8 +28,10 @@ fn pause_and_resume_with_quorum() {
     assert!(!c.is_paused());
     let approvers = vec![&env, g.get(0).unwrap(), g.get(1).unwrap()];
     c.pause_all(&approvers, &reason(&env));
-    assert!(c.is_paused());
+    // `env.auths()` reflects only the most recent top-level invocation, so
+    // check it before calling anything else.
     assert_eq!(env.auths().len(), 2);
+    assert!(c.is_paused());
     c.resume_all(&approvers);
     assert!(!c.is_paused());
 }

@@ -4058,7 +4058,8 @@ impl AhjoorEscrowContract {
         // Check if deadline has passed
         let now = env.ledger().timestamp();
         let elapsed = now.saturating_sub(deadline_start);
-        if elapsed < effective_timeout {
+        // The timeout must have strictly passed, not merely been reached.
+        if elapsed <= effective_timeout {
             panic_with_error!(&env, EscrowErrorExt::DisputeTimeoutDeadlineHasNotPassedYet);
         }
 
@@ -6000,7 +6001,6 @@ impl AhjoorEscrowContract {
 
     /// Admin function to set maximum allowed revision requests per escrow.
     pub fn set_max_revision_requests(env: Env, admin: Address, escrow_id: u32, max_requests: u32) {
-        admin.require_auth();
         Self::require_admin(&env, &admin);
 
         env.storage()
@@ -6013,7 +6013,6 @@ impl AhjoorEscrowContract {
 
     /// Admin function to set default revision response deadline.
     pub fn set_revision_response_deadline(env: Env, admin: Address, deadline_seconds: u64) {
-        admin.require_auth();
         Self::require_admin(&env, &admin);
 
         if deadline_seconds == 0 {
