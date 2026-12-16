@@ -445,6 +445,56 @@ pub enum DataKey3 {
     InstallmentPlan(u32),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// #1170: Swap router used to pay refunds in a customer-preferred token.
+    SwapRouter,
+    /// #1170: Admin-configured max slippage (bps) tolerated on refund swaps.
+    RefundSwapMaxSlippageBps,
+    /// #1170: Token the customer asked to be refunded in.
+    RefundPreferredToken(u32),
+    /// #1170: What a processed refund actually paid the customer.
+    RefundPayout(u32),
+}
+
+/// #1170: Record of what a processed refund actually paid the customer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundPayout {
+    /// Token delivered to the recipient.
+    pub token: Address,
+    /// Amount delivered to the recipient, in `token` units.
+    pub amount: i128,
+    /// True when the payout was swapped into the customer's preferred token.
+    pub swapped: bool,
+}
+
+/// #1170: Default max slippage on refund swaps (1%).
+const DEFAULT_REFUND_SWAP_MAX_SLIPPAGE_BPS: u32 = 100;
+
+// ---------------------------------------------------------------------------
+// #1170: Swap router interface used to pay refunds in a preferred token.
+//
+// `quote` returns the expected output for `amount_in`. `swap` pulls
+// `amount_in` of `token_in` from `sender` via `transfer_from` (this contract
+// grants the router a one-ledger allowance first), delivers at least
+// `min_amount_out` of `token_out` to `recipient`, and must revert otherwise.
+// ---------------------------------------------------------------------------
+mod swap_router {
+    use soroban_sdk::{contractclient, Address, Env};
+
+    #[allow(dead_code)]
+    #[contractclient(name = "SwapRouterClient")]
+    pub trait SwapRouterInterface {
+        fn quote(env: Env, token_in: Address, token_out: Address, amount_in: i128) -> i128;
+        fn swap(
+            env: Env,
+            sender: Address,
+            token_in: Address,
+            token_out: Address,
+            amount_in: i128,
+            min_amount_out: i128,
+            recipient: Address,
+        ) -> i128;
+    }
 }
 
 /// #1174: A delegate and its optional approval cap.

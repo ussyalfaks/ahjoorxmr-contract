@@ -391,6 +391,22 @@ pub enum EscrowErrorExt5 {
     CannotExtendDeadlineDuringDispute = 35,
     /// set_keeper_reward_bps: value exceeds the configured maximum.
     KeeperRewardBpsExceedsMaximum = 36,
+    /// Multi-asset escrow: the asset allocation list must contain at least one entry.
+    AssetListCannotBeEmpty = 37,
+    /// Multi-asset escrow: too many distinct assets in a single escrow.
+    TooManyAssetsInEscrow = 38,
+    /// Multi-asset escrow: the same token address appears more than once in the asset list.
+    DuplicateTokenInAssetList = 39,
+    /// Multi-asset escrow: each asset's amount must be positive.
+    AssetAmountMustBePositive = 40,
+    /// Multi-asset escrow: the escrow is not in the Active status required for this action.
+    MultiAssetEscrowNotActive = 41,
+    /// Multi-asset escrow: only the buyer or arbiter may release the escrow.
+    OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow = 42,
+    /// Multi-asset escrow: only the buyer or arbiter may refund the escrow.
+    OnlyBuyerOrArbiterCanRefundMultiAssetEscrow = 43,
+    /// Multi-asset escrow: the buyer may only self-refund after the deadline has passed.
+    RefundNotYetAvailableBeforeDeadline = 44,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1028,6 +1044,10 @@ pub enum DataKey3 {
     KeeperRewardBps,
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// Counter for multi-asset escrow IDs (separate namespace from single-asset `Escrow`).
+    MultiAssetEscrowCounter,
+    /// multi_asset_escrow_id -> MultiAssetEscrow
+    MultiAssetEscrow(u32),
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -1298,6 +1318,20 @@ mod events;
 
 #[contract]
 pub struct AhjoorEscrowContract;
+
+impl AhjoorEscrowContract {
+    /// Persist an escrow record and bump its TTL.
+    fn save_escrow(env: &Env, escrow_id: u32, escrow: &Escrow) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::Escrow(escrow_id), escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Escrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+}
 
 #[contractimpl]
 impl AhjoorEscrowContract {

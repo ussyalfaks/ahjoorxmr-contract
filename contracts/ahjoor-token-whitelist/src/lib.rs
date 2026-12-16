@@ -265,6 +265,11 @@ pub enum DataKey {
     CuratorProposal(u32),
     /// Maximum open stake-free proposals per curator.
     CuratorMaxOpenProposals,
+    /// Token that integrators should migrate to from a deprecated token
+    /// (e.g. bridged USDC -> native USDC). Survives the sunset so the pointer
+    /// is still readable after the old token is delisted; cleared by
+    /// `undeprecate_token` or when the old token is re-added.
+    TokenReplacement(Address),
 }
 
 #[contracttype]

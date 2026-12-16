@@ -358,6 +358,19 @@ pub enum ExtError3 {
     InvalidNoConfidenceNominee = 183,
     /// The outgoing admin may not vote on a NoConfidence proposal.
     AdminCannotVoteOnNoConfidence = 184,
+    // ── Payout Splits (#1123) ────────────────────────────────────────────────
+    /// Payout splits are invalid (empty, too many, duplicate/contract
+    /// recipient, zero bps, or total bps not equal to 10_000).
+    InvalidPayoutSplit = 185,
+    /// Payout splits and a single payout beneficiary cannot both be active.
+    PayoutSplitsBeneficiaryConflict = 186,
+    // ── Contribution Amount Governance (#1127) ───────────────────────────────
+    /// The proposed contribution amount must be positive.
+    InvalidContributionAmount = 189,
+    /// `amount * member_count` overflows i128.
+    ContributionAmountOverflow = 190,
+    /// A contribution amount change is already scheduled for the next cycle.
+    ContributionAmountChangePending = 191,
 }
 
 /// Extension error codes 183+ — overflow from ExtError3 (50-variant limit).
