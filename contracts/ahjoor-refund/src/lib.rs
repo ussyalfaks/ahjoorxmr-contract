@@ -8236,6 +8236,9 @@ mod test_revoke_approval;
 
 #[cfg(test)]
 mod test_installments;
+
+#[cfg(test)]
+mod test_global_refund_policy;
 /// Event: Customer appealed a rejected refund (#159)
 #[contractevent]
 #[derive(Clone, Debug)]
