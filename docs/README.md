@@ -5,6 +5,7 @@ reference docs for the repository, grouped by contract.
 
 ## `ahjoor-payments`
 
+- [**Subscriptions, Trials and Plan Changes in ahjoor-payments**](payments-subscriptions.md) — Subscription creation and charging, optional trials, plan switching with one-time proration credits, and the v1 vs v2 pause and resume flows.
 - [**Payout Address Rotation**](payments-payout-address-rotation.md) — How merchants can securely change their payout address with a delay period for stolen-key protection.
 - [**Failed Auto-Debit Retry Queue in ahjoor-payments**](payments-retry-queue.md) — Configurable exponential back-off retry queue for failed recurring debits, early customer retry trigger, max attempt handling, and recurring invoice cycle integration.
 - [**Merchant Collateral in ahjoor-payments**](payments-collateral.md) — Overview of required collateral deposits, minimum balances, withdrawals, and dispute slashing.
