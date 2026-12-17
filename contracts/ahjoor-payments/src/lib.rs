@@ -7423,6 +7423,96 @@ impl AhjoorPaymentsContract {
         skipped
     }
 
+    /// Merchant cancels a batch of its own pending payments (#1273).
+    /// Cap: the admin-configured max batch size (`set_max_batch_size`).
+    /// Each cancelled payment is refunded in full to its customer and emits
+    /// PaymentCancelledByMerchant and PaymentStatusChanged.
+    /// IDs that are unknown or no longer Pending are skipped and returned.
+    /// A payment belonging to another merchant aborts the whole call.
+    pub fn merchant_bulk_cancel_pending(
+        env: Env,
+        merchant: Address,
+        payment_ids: Vec<u32>,
+    ) -> Vec<u32> {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let batch_len = payment_ids.len();
+        if batch_len == 0 {
+            panic!("Batch cannot be empty");
+        }
+        let max_batch_size: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxBatchSize)
+            .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+        if batch_len > max_batch_size {
+            panic!("Batch size exceeds maximum allowed");
+        }
+
+        let mut skipped: Vec<u32> = Vec::new(&env);
+        for payment_id in payment_ids.iter() {
+            let Some(mut payment) = env
+                .storage()
+                .persistent()
+                .get::<_, Payment>(&DataKey::Payment(payment_id))
+            else {
+                skipped.push_back(payment_id);
+                continue;
+            };
+
+            if payment.merchant != merchant {
+                panic!("Only the payment merchant can cancel");
+            }
+            if payment.status != PaymentStatus::Pending {
+                skipped.push_back(payment_id);
+                continue;
+            }
+
+            let refund_amount = payment.amount - payment.refunded_amount;
+            if refund_amount > 0 {
+                let token_client = token::Client::new(&env, &payment.token);
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &payment.customer,
+                    &refund_amount,
+                );
+            }
+
+            let old_status = payment.status;
+            payment.status = PaymentStatus::Refunded;
+            payment.refunded_amount = payment.amount;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id), &payment);
+            env.storage().persistent().extend_ttl(
+                &DataKey::Payment(payment_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+
+            Self::inc_global_refunded(&env, &payment.token, refund_amount);
+            Self::inc_merchant_refunded(&env, &merchant, &payment.token, refund_amount);
+            events::emit_payment_cancelled_by_merchant(
+                &env,
+                payment_id,
+                payment.customer.clone(),
+                refund_amount,
+            );
+            events::emit_payment_status_changed(
+                &env,
+                payment_id,
+                old_status,
+                PaymentStatus::Refunded,
+            );
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        skipped
+    }
+
     pub fn pause_contract(env: Env, admin: Address, reason: String) {
         Self::require_admin(&env, &admin);
 
