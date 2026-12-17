@@ -364,6 +364,8 @@ pub enum ExtError2 {
     DeductionsExceedDeposit = 122,
     /// #1167: caller is not the contract admin.
     NotAdmin = 123,
+    /// Reusable payment request: this payment would exceed its total amount cap.
+    PaymentRequestCapExceeded = 124,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -666,7 +668,7 @@ pub struct PaymentRequest {
     pub metadata: Option<Map<String, String>>,
 }
 
-/// Reusable merchant payment link with an optional use limit and expiry.
+/// Reusable merchant payment link with an optional use limit, total amount cap and expiry.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReusablePaymentRequest {
@@ -678,6 +680,12 @@ pub struct ReusablePaymentRequest {
     pub uses: u32,
     pub expires_at: Option<u64>,
     pub active: bool,
+    /// Optional cap on the sum of all payments collected through this link.
+    pub max_total_amount: Option<i128>,
+    /// Sum of amounts of all payments created through this link.
+    pub total_collected: i128,
+    /// `max_total_amount - total_collected`, or None when no cap is set.
+    pub remaining_total_amount: Option<i128>,
 }
 
 /// Consent record for zero-amount agreement signing (#307)
@@ -1664,6 +1672,7 @@ impl AhjoorPaymentsContract {
         amount: i128,
         max_uses: Option<u32>,
         expires_at: Option<u64>,
+        max_total_amount: Option<i128>,
     ) -> u32 {
         Self::require_not_paused(&env);
         merchant.require_auth();
@@ -1672,6 +1681,10 @@ impl AhjoorPaymentsContract {
             panic!("Payment amount must be positive");
         }
         if max_uses == Some(0) {
+            panic_with_error!(&env, ExtError::InvalidAmount);
+        }
+        // The cap must be able to admit at least one payment of `amount`.
+        if max_total_amount.is_some_and(|cap| cap < amount) {
             panic_with_error!(&env, ExtError::InvalidAmount);
         }
         if expires_at.is_some_and(|expiry| expiry <= env.ledger().timestamp()) {
@@ -1702,6 +1715,9 @@ impl AhjoorPaymentsContract {
             uses: 0,
             expires_at,
             active: true,
+            max_total_amount,
+            total_collected: 0,
+            remaining_total_amount: max_total_amount,
         };
         let key = DataKey3::PaymentRequest(request_id);
         env.storage().persistent().set(&key, &request);
@@ -1741,6 +1757,20 @@ impl AhjoorPaymentsContract {
         }
         if request.max_uses.is_some_and(|max_uses| request.uses >= max_uses) {
             panic_with_error!(&env, ExtError::PaymentRequestExhausted);
+        }
+        if let Some(max_total) = request.max_total_amount {
+            // `total_collected` never exceeds `max_total`, so this subtraction cannot overflow.
+            let remaining = max_total - request.total_collected;
+            if request.amount > remaining {
+                panic_with_error!(&env, ExtError2::PaymentRequestCapExceeded);
+            }
+            request.total_collected += request.amount;
+            request.remaining_total_amount = Some(remaining - request.amount);
+        } else {
+            request.total_collected = request
+                .total_collected
+                .checked_add(request.amount)
+                .expect("Payment request total overflow");
         }
 
         request.uses = request
