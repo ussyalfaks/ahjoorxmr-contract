@@ -1425,6 +1425,20 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// Persistent: prepaid periods held for a subscription (subscription_id → SubscriptionPrepayment)
+    SubscriptionPrepay(u32),
+    /// Persistent: merchant-configured prepay discount in bps (merchant → u32)
+    PrepayDiscountBps(Address),
+}
+
+/// Prepaid balance held by the contract for a subscription (prepay feature).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionPrepayment {
+    /// Number of prepaid periods not yet charged
+    pub periods_remaining: u32,
+    /// Token amount still held by the contract for those periods
+    pub balance: i128,
 }
 
 mod price_quotes;
@@ -6918,21 +6932,27 @@ impl AhjoorPaymentsContract {
 
         let client = token::Client::new(&env, &sub.token);
         let mut charge_amount = sub.amount;
-        if sub.pending_prorated_credit > 0 {
-            // Apply one-time credit on the first charge after plan change.
-            if sub.pending_prorated_credit >= charge_amount {
-                charge_amount = 0;
-            } else {
-                charge_amount -= sub.pending_prorated_credit;
+        if let Some(released) = Self::release_prepaid_period(&env, subscription_id) {
+            // Prepaid period: draw from the contract-held balance before the customer.
+            charge_amount = released;
+            client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
+        } else {
+            if sub.pending_prorated_credit > 0 {
+                // Apply one-time credit on the first charge after plan change.
+                if sub.pending_prorated_credit >= charge_amount {
+                    charge_amount = 0;
+                } else {
+                    charge_amount -= sub.pending_prorated_credit;
+                }
+                sub.pending_prorated_credit = 0;
             }
-            sub.pending_prorated_credit = 0;
+            client.transfer(
+                &sub.subscriber,
+                &env.current_contract_address(),
+                &charge_amount,
+            );
+            client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
         }
-        client.transfer(
-            &sub.subscriber,
-            &env.current_contract_address(),
-            &charge_amount,
-        );
-        client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
 
         sub.last_charged_at = now;
         sub.charges_count += 1;
@@ -6994,7 +7014,171 @@ impl AhjoorPaymentsContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
+        // Refund any unused prepaid balance held for this subscription (#1266).
+        let prepay_key = DataKey4::SubscriptionPrepay(subscription_id);
+        if let Some(prepay) = env
+            .storage()
+            .persistent()
+            .get::<DataKey4, SubscriptionPrepayment>(&prepay_key)
+        {
+            env.storage().persistent().remove(&prepay_key);
+            if prepay.balance > 0 {
+                token::Client::new(&env, &sub.token).transfer(
+                    &env.current_contract_address(),
+                    &sub.subscriber,
+                    &prepay.balance,
+                );
+                events::emit_subscription_prepay_refunded(
+                    &env,
+                    subscription_id,
+                    sub.subscriber.clone(),
+                    prepay.balance,
+                );
+            }
+        }
+
         events::emit_subscription_cancelled(&env, subscription_id, caller);
+    }
+
+    /// Merchant sets the discount (bps off the full price) applied to subscription
+    /// prepayments (#1266). `bps = 0` removes the discount.
+    pub fn set_prepay_discount_bps(env: Env, merchant: Address, bps: u32) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+        if bps > 10_000 {
+            panic!("Discount bps must be at most 10000");
+        }
+        let key = DataKey4::PrepayDiscountBps(merchant);
+        if bps == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &bps);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+    }
+
+    /// Returns the merchant's prepay discount in bps (0 when unset).
+    pub fn get_prepay_discount_bps(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::PrepayDiscountBps(merchant))
+            .unwrap_or(0)
+    }
+
+    /// Subscriber prepays `periods` future charges of a subscription (#1266).
+    ///
+    /// The discounted total (`amount * periods * (10000 - discount_bps) / 10000`)
+    /// is pulled from the subscriber into the contract now. Each later
+    /// `charge_subscription` releases its share of that balance to the merchant
+    /// instead of pulling from the subscriber. Returns the amount paid.
+    pub fn prepay_subscription(
+        env: Env,
+        subscriber: Address,
+        subscription_id: u32,
+        periods: u32,
+    ) -> i128 {
+        Self::require_not_paused(&env);
+        subscriber.require_auth();
+        if periods == 0 {
+            panic!("Periods must be positive");
+        }
+
+        let sub: Subscription = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Subscription(subscription_id))
+            .expect("Subscription not found");
+        if sub.subscriber != subscriber {
+            panic!("Only the subscriber can prepay");
+        }
+        if !sub.active {
+            panic!("Subscription is cancelled");
+        }
+
+        let key = DataKey4::SubscriptionPrepay(subscription_id);
+        let mut prepay: SubscriptionPrepayment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(SubscriptionPrepayment {
+                periods_remaining: 0,
+                balance: 0,
+            });
+
+        let new_remaining = prepay
+            .periods_remaining
+            .checked_add(periods)
+            .expect("Prepaid periods overflow");
+        if sub.max_charges > 0
+            && u64::from(new_remaining) + u64::from(sub.charges_count) > u64::from(sub.max_charges)
+        {
+            panic!("Prepaid periods exceed max charges");
+        }
+
+        let discount_bps = Self::get_prepay_discount_bps(env.clone(), sub.merchant.clone());
+        let cost = sub
+            .amount
+            .checked_mul(i128::from(periods))
+            .and_then(|gross| gross.checked_mul(i128::from(10_000 - discount_bps)))
+            .expect("Prepay amount overflow")
+            / 10_000;
+
+        token::Client::new(&env, &sub.token).transfer(
+            &subscriber,
+            &env.current_contract_address(),
+            &cost,
+        );
+
+        prepay.periods_remaining = new_remaining;
+        prepay.balance += cost;
+        env.storage().persistent().set(&key, &prepay);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        events::emit_subscription_prepaid(&env, subscription_id, subscriber, periods, cost);
+        cost
+    }
+
+    /// Consumes one prepaid period and returns the amount released to the merchant
+    /// from the held balance, or `None` when no prepaid periods remain (#1266).
+    /// The final prepaid period releases whatever balance is left, so rounding
+    /// dust never gets stranded.
+    fn release_prepaid_period(env: &Env, subscription_id: u32) -> Option<i128> {
+        let key = DataKey4::SubscriptionPrepay(subscription_id);
+        let mut prepay: SubscriptionPrepayment = env.storage().persistent().get(&key)?;
+        if prepay.periods_remaining == 0 {
+            return None;
+        }
+
+        let release = if prepay.periods_remaining == 1 {
+            prepay.balance
+        } else {
+            prepay.balance / i128::from(prepay.periods_remaining)
+        };
+        prepay.periods_remaining -= 1;
+        prepay.balance -= release;
+
+        if prepay.periods_remaining == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &prepay);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+        Some(release)
     }
 
     /// Read a subscription.
@@ -13830,3 +14014,4 @@ mod test_split_bill;
 mod test_subscription_seats;
 #[cfg(test)]
 mod test_payment_request_tip_split;
+mod test_subscription_prepay;

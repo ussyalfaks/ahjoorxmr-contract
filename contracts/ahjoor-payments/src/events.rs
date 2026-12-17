@@ -278,6 +278,25 @@ pub struct SubscriptionTrialEnded {
     pub subscription_id: u32,
 }
 
+/// Event: Customer prepaid multiple subscription periods (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepaid {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub periods: u32,
+    pub amount_paid: i128,
+}
+
+/// Event: Unused prepaid balance refunded on subscription cancellation (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepayRefunded {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub amount: i128,
+}
+
 /// Event: Subscription plan changed with prorated credit applied to next charge
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -667,6 +686,36 @@ pub fn emit_subscription_trial_started(e: &Env, subscription_id: u32, trial_ends
 
 pub fn emit_subscription_trial_ended(e: &Env, subscription_id: u32) {
     SubscriptionTrialEnded { subscription_id }.publish(e);
+}
+
+pub fn emit_subscription_prepaid(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    periods: u32,
+    amount_paid: i128,
+) {
+    SubscriptionPrepaid {
+        subscription_id,
+        subscriber,
+        periods,
+        amount_paid,
+    }
+    .publish(e);
+}
+
+pub fn emit_subscription_prepay_refunded(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    amount: i128,
+) {
+    SubscriptionPrepayRefunded {
+        subscription_id,
+        subscriber,
+        amount,
+    }
+    .publish(e);
 }
 
 pub fn emit_subscription_plan_changed(
