@@ -13985,6 +13985,7 @@ impl AhjoorContract {
 }
 
 mod test;
+mod test_admin_multisig;
 mod test_audit_trail;
 mod test_contrib_delegation;
 mod test_contribution_amount_governance;

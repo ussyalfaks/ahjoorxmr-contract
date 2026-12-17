@@ -649,6 +649,29 @@ pub fn emit_subscription_charged(
     .publish(e);
 }
 
+/// Event: Merchant reported usage on a metered subscription (#1158)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MeteredUsageReported {
+    pub subscription_id: u32,
+    pub units_added: u64,
+    pub total_units: u64,
+}
+
+pub fn emit_metered_usage_reported(
+    e: &Env,
+    subscription_id: u32,
+    units_added: u64,
+    total_units: u64,
+) {
+    MeteredUsageReported {
+        subscription_id,
+        units_added,
+        total_units,
+    }
+    .publish(e);
+}
+
 pub fn emit_subscription_cancelled(e: &Env, subscription_id: u32, cancelled_by: Address) {
     SubscriptionCancelled {
         subscription_id,
