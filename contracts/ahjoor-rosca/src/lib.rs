@@ -53,9 +53,11 @@ mod obligations;
 mod payout_escrow;
 mod payout_split;
 mod penalty_waiver;
+mod proposal_cancel;
 mod proposal_guard;
 pub use proposal_guard::ProposalDeposit;
 mod reputation;
+pub use reputation::RegistryFailureMode;
 mod round_extension;
 pub mod savings_goal_tracking;
 pub mod savings_goal_tracking_impl;
@@ -4097,6 +4099,9 @@ impl AhjoorContract {
         internals::check_not_frozen(&env);
         requester.require_auth();
         join_requests::request(&env, &requester);
+        // Checked after the request's own validation so its errors keep
+        // precedence; a failure reverts the recorded request.
+        reputation::require_min_combined_score(&env, &requester);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -5561,6 +5566,36 @@ impl AhjoorContract {
     /// The deposit still held for `proposal_id`, if any.
     pub fn get_proposal_deposit(env: Env, proposal_id: u32) -> Option<ProposalDeposit> {
         proposal_guard::get_deposit(&env, proposal_id)
+    }
+
+    // ── Proposal cancellation (#1290) ────────────────────────────────────────
+
+    /// Creator or admin: cancel a `Pending` proposal before its voting window
+    /// ends. Allowed while no vote has been cast, or within the cancellation
+    /// cutoff after creation once votes exist. The proposal is marked
+    /// `Cancelled` and can no longer be voted on or executed. Its deposit is
+    /// refunded when the creator cancels and forfeited to the reward pool
+    /// when the admin cancels another member's proposal.
+    pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u32) {
+        internals::check_not_paused(&env);
+        caller.require_auth();
+        proposal_cancel::cancel(&env, &caller, proposal_id);
+    }
+
+    /// Admin: seconds after creation during which a proposal that already
+    /// has votes can still be cancelled. 0 (default) allows cancelling only
+    /// proposals with no votes.
+    pub fn set_proposal_cancel_cutoff(env: Env, admin: Address, cutoff_secs: u64) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_cancel::set_cutoff(&env, cutoff_secs);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_proposal_cancel_cutoff(env: Env) -> u64 {
+        proposal_cancel::cutoff(&env)
     }
 
     // ── Admin rotation (#1293) ───────────────────────────────────────────────
@@ -8177,6 +8212,7 @@ impl AhjoorContract {
         }
         bans::require_not_banned(&env, &invitee);
         charter::require_charter_acknowledged(&env, &invitee);
+        reputation::require_min_combined_score(&env, &invitee);
 
         // Remove from approved list
         let mut new_approved: Vec<Address> = Vec::new(&env);
@@ -8968,6 +9004,7 @@ impl AhjoorContract {
             panic_with_error!(&env, Error::MemberHasExited);
         }
         bans::require_not_banned(&env, &caller);
+        reputation::require_min_combined_score(&env, &caller);
 
         let mut waitlist: Vec<(Address, u64)> = env
             .storage()
@@ -10668,6 +10705,7 @@ impl AhjoorContract {
 
         // Check min credit score before allowing join
         Self::require_min_credit_score_internal(&env, &member);
+        reputation::require_min_combined_score(&env, &member);
 
         let mut member_tier_index: Map<Address, u32> = env
             .storage()
@@ -10916,6 +10954,37 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin (#1292): minimum combined reputation-registry score (0..=10_000)
+    /// required to join. Checked on every join path while a registry is
+    /// configured; 0 (default) turns the check off.
+    pub fn set_min_combined_score(env: Env, admin: Address, min_score: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        reputation::set_min_combined_score(&env, min_score);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_min_combined_score(env: Env) -> u32 {
+        reputation::min_combined_score(&env)
+    }
+
+    /// Admin (#1292): whether joins are allowed or denied when the
+    /// reputation registry cannot be read. Defaults to `Deny`.
+    pub fn set_registry_failure_mode(env: Env, admin: Address, mode: RegistryFailureMode) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        reputation::set_failure_mode(&env, mode);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_registry_failure_mode(env: Env) -> RegistryFailureMode {
+        reputation::failure_mode(&env)
     }
 
     pub fn get_reputation_registry(env: Env) -> Option<Address> {
@@ -11541,6 +11610,9 @@ impl AhjoorContract {
         let now = env.ledger().timestamp();
         if now > proposal.deadline {
             panic_with_error!(&env, Error::VotingDeadlinePassed);
+        }
+        if proposal.status != ProposalStatus::Pending {
+            panic_with_error!(&env, Error::ProposalNotPending);
         }
 
         let mut votes: Map<u32, Map<Address, bool>> = env
@@ -14071,6 +14143,10 @@ mod test_new_features;
 mod test_no_confidence;
 #[cfg(test)]
 mod test_governance_controls;
+#[cfg(test)]
+mod test_proposal_cancel;
+#[cfg(test)]
+mod test_reputation_gate;
 mod test_proxy;
 mod test_quorum;
 #[cfg(test)]
