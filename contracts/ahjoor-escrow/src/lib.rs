@@ -433,6 +433,16 @@ pub enum EscrowErrorExt6 {
     EvidenceResponseDeadlineNotPassed = 9,
 }
 
+/// #1256: Error codes for buyer-required minimum seller ratings.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscrowErrorExt7 {
+    /// The seller's average rating is below the buyer's `min_seller_rating`.
+    SellerRatingBelowMinimum = 1,
+    /// The seller has no ratings and the buyer did not allow unrated sellers.
+    UnratedSellerNotAllowed = 2,
+}
+
 /// #977: Mutual settlement offer for a disputed escrow.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1450,6 +1460,64 @@ impl AhjoorEscrowContract {
             dispute_default_winner: None,
             auto_renew_max_renewals: None,
 
+            auto_renew_interval_ledgers: None,
+        };
+
+        Self::create_escrow_core(&env, &buyer, request)
+    }
+
+    /// #1256: Create a new escrow, but only if the seller's average rating meets
+    /// `min_seller_rating` (1-5). Unrated sellers pass only when `allow_unrated_sellers` is true.
+    /// `None` disables the check and behaves like `create_escrow`.
+    pub fn create_escrow_with_min_rating(
+        env: Env,
+        buyer: Address,
+        seller: Address,
+        arbiter: Address,
+        amount: i128,
+        token: Address,
+        deadline: u64,
+        metadata_hash: Option<BytesN<32>>,
+        sellers: Vec<(Address, u32)>,
+        min_seller_rating: Option<u32>,
+        allow_unrated_sellers: bool,
+    ) -> u32 {
+        Self::require_not_paused(&env);
+        buyer.require_auth();
+
+        if let Some(min_rating) = min_seller_rating {
+            if min_rating < 1 || min_rating > 5 {
+                panic_with_error!(&env, EscrowErrorExt4::RatingMustBeBetween1And5);
+            }
+            let (avg_x100, count) = Self::get_party_rating(env.clone(), seller.clone());
+            if count == 0 {
+                if !allow_unrated_sellers {
+                    panic_with_error!(&env, EscrowErrorExt7::UnratedSellerNotAllowed);
+                }
+            } else if avg_x100 < min_rating * 100 {
+                panic_with_error!(&env, EscrowErrorExt7::SellerRatingBelowMinimum);
+            }
+        }
+
+        let request = EscrowCreateRequest {
+            seller,
+            arbiter,
+            amount,
+            token,
+            deadline,
+            metadata_hash,
+            sellers,
+            auto_renew: false,
+            renewal_count: 0,
+            buyer_inactivity_secs: 0,
+            min_lock_until: None,
+            release_base: None,
+            release_quote: None,
+            release_comparison: None,
+            release_threshold_price: None,
+            arbiter_fee_bps: None,
+            dispute_default_winner: None,
+            auto_renew_max_renewals: None,
             auto_renew_interval_ledgers: None,
         };
 
@@ -10725,6 +10793,12 @@ impl AhjoorEscrowContract {
         (avg_x100, count)
     }
 
+    /// #1256: Returns (avg_score_x100, rating_count) for a buyer or seller.
+    /// Same encoding as `get_reputation`: average is scaled by 100, (0, 0) if unrated.
+    pub fn get_party_rating(env: Env, party: Address) -> (u32, u32) {
+        Self::get_reputation(env, party)
+    }
+
     // ── #332: Milestone BPS Progressive Release ───────────────────────────────
 
     /// Create an escrow divided into named milestones with proportional BPS payouts.
@@ -11710,3 +11784,6 @@ mod test_multi_asset_escrow;
 
 #[cfg(test)]
 mod test_revision_requests;
+
+#[cfg(test)]
+mod test_min_seller_rating;
