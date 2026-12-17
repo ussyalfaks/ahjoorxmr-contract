@@ -39,6 +39,7 @@ mod audit_trail;
 mod bans;
 mod charter;
 mod contribution_amount;
+mod round_duration;
 mod cycle_limit;
 mod errors;
 mod escrow_client;
@@ -4703,6 +4704,9 @@ impl AhjoorContract {
                 Some(amount) => contribution_amount::validate(&env, amount),
                 None => panic_with_error!(&env, ExtError3::InvalidContributionAmount),
             },
+            ProposalType::ChangeRoundDuration => {
+                round_duration::validate(&env, execution_data);
+            }
             _ => {}
         }
 
@@ -5420,6 +5424,9 @@ impl AhjoorContract {
                     None => panic_with_error!(&env, ExtError3::InvalidContributionAmount),
                 };
                 contribution_amount::schedule(&env, proposal_id, amount);
+            }
+            ProposalType::ChangeRoundDuration => {
+                round_duration::schedule(&env, proposal.execution_data);
             }
             ProposalType::MemberFreeze => {
                 let mut reasons: Map<u32, BytesN<32>> = env
@@ -13988,6 +13995,7 @@ mod test;
 mod test_audit_trail;
 mod test_contrib_delegation;
 mod test_contribution_amount_governance;
+mod test_round_duration_governance;
 mod test_cosigner_guarantee;
 mod test_dissolution;
 mod test_emergency_loan;

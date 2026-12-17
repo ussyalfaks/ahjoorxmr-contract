@@ -160,6 +160,9 @@ pub enum ProposalType {
     NoConfidence = 12,
     /// Change the group's contribution amount from the next cycle onward.
     ChangeContributionAmount = 13,
+    /// Change the round duration (seconds) from the next round onward.
+    /// `execution_data` carries the new duration, bounded by `set_round_duration_bounds`.
+    ChangeRoundDuration = 14,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
