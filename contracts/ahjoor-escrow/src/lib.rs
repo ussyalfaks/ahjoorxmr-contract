@@ -407,6 +407,8 @@ pub enum EscrowErrorExt5 {
     OnlyBuyerOrArbiterCanRefundMultiAssetEscrow = 43,
     /// Multi-asset escrow: the buyer may only self-refund after the deadline has passed.
     RefundNotYetAvailableBeforeDeadline = 44,
+    /// #1257: fee discount tier has a score above the registry maximum or a discount above 100%.
+    InvalidReputationFeeDiscountTier = 45,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1048,6 +1050,22 @@ pub enum DataKey3 {
     MultiAssetEscrowCounter,
     /// multi_asset_escrow_id -> MultiAssetEscrow
     MultiAssetEscrow(u32),
+    /// #1257: Instance: optional `ahjoor-common` reputation registry for buyer fee discounts.
+    ReputationRegistry,
+    /// #1257: Instance: reputation fee discount tiers (Vec<RepFeeDiscountTier>).
+    RepFeeDiscountTiers,
+    /// #1257: protocol fee discount (bps) locked in at escrow creation from the buyer's reputation.
+    FeeDiscountBps(u32),
+}
+
+/// #1257: A reputation tier for protocol fee discounts. A buyer whose registry
+/// combined score is at least `min_score` (0..=10_000) receives `discount_bps`
+/// off the protocol fee. The largest discount among the matching tiers applies.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepFeeDiscountTier {
+    pub min_score: u32,
+    pub discount_bps: u32,
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -2309,6 +2327,19 @@ impl AhjoorEscrowContract {
             top_up_history: Vec::new(env),
             top_up_acknowledged: true,
         };
+
+        // #1257: lock in the buyer's reputation-based protocol fee discount.
+        let fee_discount_bps = Self::reputation_fee_discount_bps(env, buyer);
+        if fee_discount_bps > 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey3::FeeDiscountBps(escrow_id), &fee_discount_bps);
+            env.storage().persistent().extend_ttl(
+                &DataKey3::FeeDiscountBps(escrow_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
 
         Self::save_escrow(env, escrow_id, &escrow);
 
@@ -3717,11 +3748,7 @@ impl AhjoorEscrowContract {
             Self::record_bounty_disbursement(env, escrow_id, arbiter_fee);
         }
 
-        let fee_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProtocolFeeBps)
-            .unwrap_or(0);
+        let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id);
         let full_protocol_fee = (escrow.amount * fee_bps as i128) / 10_000;
 
         // Fee sponsorship: a full refund to the buyer returns the sponsorship;
@@ -4662,6 +4689,60 @@ impl AhjoorEscrowContract {
         (fee_bps, fee_recipient)
     }
 
+    /// #1257: Admin sets (or clears with `None`) the reputation registry used to
+    /// discount buyers' protocol fees at escrow creation.
+    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        match registry {
+            Some(r) => env.storage().instance().set(&DataKey3::ReputationRegistry, &r),
+            None => env.storage().instance().remove(&DataKey3::ReputationRegistry),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_reputation_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::ReputationRegistry)
+    }
+
+    /// #1257: Admin sets the reputation fee discount tiers. An empty list disables
+    /// discounts. `min_score` must be within `0..=10_000` and `discount_bps` within
+    /// `0..=10_000`.
+    pub fn set_reputation_fee_discount_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<RepFeeDiscountTier>,
+    ) {
+        Self::require_admin(&env, &admin);
+        for tier in tiers.iter() {
+            if tier.min_score > ahjoor_common::reputation::MAX_SCORE || tier.discount_bps > 10_000 {
+                panic_with_error!(&env, EscrowErrorExt5::InvalidReputationFeeDiscountTier);
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::RepFeeDiscountTiers, &tiers);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_reputation_fee_discount_tiers(env: Env) -> Vec<RepFeeDiscountTier> {
+        env.storage()
+            .instance()
+            .get(&DataKey3::RepFeeDiscountTiers)
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// #1257: Protocol fee discount (bps) locked in for `escrow_id` at creation.
+    pub fn get_escrow_fee_discount_bps(env: Env, escrow_id: u32) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::FeeDiscountBps(escrow_id))
+            .unwrap_or(0)
+    }
+
     /// Sponsor the protocol fee for `escrow_id`. Transfers the expected fee
     /// (at the current fee rate) from `sponsor` into the contract so the fee is
     /// not deducted from the escrowed amount. An escrow can be sponsored once.
@@ -4684,11 +4765,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::FeeAlreadySponsored);
         }
 
-        let fee_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProtocolFeeBps)
-            .unwrap_or(0);
+        let fee_bps = Self::effective_protocol_fee_bps(&env, escrow_id);
         let amount = (escrow.amount * fee_bps as i128) / 10_000;
         if amount <= 0 {
             panic_with_error!(&env, EscrowErrorExt5::NoProtocolFeeToSponsor);
@@ -4725,6 +4802,57 @@ impl AhjoorEscrowContract {
         env.storage()
             .persistent()
             .get(&DataKey3::FeeSponsorship(escrow_id))
+    }
+
+    /// #1257: Protocol fee bps for `escrow_id`, net of its creation-time reputation discount.
+    fn effective_protocol_fee_bps(env: &Env, escrow_id: u32) -> u32 {
+        let fee_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProtocolFeeBps)
+            .unwrap_or(0);
+        let discount_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::FeeDiscountBps(escrow_id))
+            .unwrap_or(0);
+        fee_bps.saturating_sub(discount_bps)
+    }
+
+    /// #1257: Discount (bps) for `buyer` from the registry's combined score. Returns 0
+    /// (full fee) when no registry or tiers are configured, the registry call fails,
+    /// or the buyer has no combined score.
+    fn reputation_fee_discount_bps(env: &Env, buyer: &Address) -> u32 {
+        let tiers: Vec<RepFeeDiscountTier> = match env
+            .storage()
+            .instance()
+            .get(&DataKey3::RepFeeDiscountTiers)
+        {
+            Some(t) => t,
+            None => return 0,
+        };
+        if tiers.is_empty() {
+            return 0;
+        }
+        let registry: Address = match env.storage().instance().get(&DataKey3::ReputationRegistry) {
+            Some(r) => r,
+            None => return 0,
+        };
+        let client = ahjoor_common::reputation::ReputationRegistryClient::new(env, &registry);
+        let score = match client.try_get_reputation(buyer) {
+            Ok(Ok(rep)) => match rep.combined_score {
+                Some(score) => score,
+                None => return 0,
+            },
+            _ => return 0,
+        };
+        let mut discount_bps = 0u32;
+        for tier in tiers.iter() {
+            if score >= tier.min_score && tier.discount_bps > discount_bps {
+                discount_bps = tier.discount_bps;
+            }
+        }
+        discount_bps
     }
 
     fn active_fee_sponsorship(env: &Env, escrow_id: u32) -> Option<FeeSponsorship> {
@@ -4790,11 +4918,7 @@ impl AhjoorEscrowContract {
     /// from the sponsorship so the seller receives the full amount.
     fn settle_fee_sponsorship_on_release(env: &Env, escrow_id: u32, token: &Address) {
         if let Some(sponsorship) = Self::active_fee_sponsorship(env, escrow_id) {
-            let fee_bps: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::ProtocolFeeBps)
-                .unwrap_or(0);
+            let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id);
             let fee_due = (sponsorship.escrow_amount * fee_bps as i128) / 10_000;
             Self::consume_fee_sponsorship(env, escrow_id, token, fee_due);
         }
@@ -11537,3 +11661,6 @@ mod test_revision_requests;
 
 #[cfg(test)]
 mod test_escrow_details;
+
+#[cfg(test)]
+mod test_reputation_fee_discount;
