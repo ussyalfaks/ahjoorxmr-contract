@@ -48,6 +48,7 @@ mod holdback;
 mod internals;
 mod join_requests;
 mod keeper_bounty;
+mod kyc;
 mod metadata;
 mod obligations;
 mod payout_escrow;
@@ -4061,7 +4062,23 @@ impl AhjoorContract {
             .expect("Admin not set");
         admin.require_auth();
 
+        kyc::require_attested(&env, &new_member);
         internals::add_member_internal(&env, &new_member);
+    }
+
+    /// Admin sets (or clears with `None`) the KYC attestation issuer that
+    /// members must be attested by before joining this group.
+    pub fn set_kyc_issuer(env: Env, admin: Address, issuer: Option<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        kyc::set_issuer(&env, &issuer);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_kyc_issuer(env: Env) -> Option<Address> {
+        kyc::issuer(&env)
     }
 
     // ── Private Groups / Join Requests ────────────────────────────────────────
@@ -4119,6 +4136,7 @@ impl AhjoorContract {
             .expect("Admin not set");
         admin.require_auth();
         join_requests::approve(&env, &requester);
+        kyc::require_attested(&env, &requester);
         internals::add_member_internal(&env, &requester);
     }
 
@@ -8111,6 +8129,7 @@ impl AhjoorContract {
         }
         bans::require_not_banned(&env, &invitee);
         charter::require_charter_acknowledged(&env, &invitee);
+        kyc::require_attested(&env, &invitee);
 
         // Remove from approved list
         let mut new_approved: Vec<Address> = Vec::new(&env);
@@ -14032,6 +14051,7 @@ mod test_clone_membership_cap;
 mod test_payout_holdback;
 mod test_max_cycles;
 mod test_ban_list;
+mod test_kyc_attestation;
 mod test_upcoming_payouts;
 mod test_member_payout_history;
 mod test_hardship_reduction;

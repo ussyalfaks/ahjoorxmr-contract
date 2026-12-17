@@ -396,4 +396,8 @@ pub enum ExtError4 {
     /// The member has no contribution recorded for this round, so no memo can
     /// be attached.
     NoContributionForMemo = 187,
+    // ── KYC Attestation ──────────────────────────────────────────────────────
+    /// The group requires a KYC attestation and the member is not attested by
+    /// the configured issuer.
+    KycAttestationRequired = 188,
 }

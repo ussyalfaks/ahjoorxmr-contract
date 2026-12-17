@@ -1317,6 +1317,11 @@ pub enum DataKey6 {
     /// changes are reported to. Absent = reporting disabled.
     ReputationRegistry,
 
+    // ── KYC Attestation ──────────────────────────────────────────────────────
+    /// Address — KYC attestation issuer that must attest a member before they
+    /// can join. Absent = no KYC requirement.
+    KycIssuer,
+
     // ── Curator Role for Governance ───────────────────────────────────────────
     /// Map<Address, Curator> — registered curators who can propose without stake.
     Curators,
