@@ -35,6 +35,7 @@ pub(crate) const MAX_UPCOMING_PAYOUTS: u32 = 50;
 pub mod types;
 pub use types::*;
 
+mod admin_rotation;
 mod audit_trail;
 mod bans;
 mod charter;
@@ -52,6 +53,8 @@ mod obligations;
 mod payout_escrow;
 mod payout_split;
 mod penalty_waiver;
+mod proposal_guard;
+pub use proposal_guard::ProposalDeposit;
 mod reputation;
 mod round_extension;
 pub mod savings_goal_tracking;
@@ -74,7 +77,7 @@ mod migration_client;
 pub use migration_client::RoscaMigrationClient;
 pub use obligations::RoscaObligationClient;
 
-use crate::errors::{Error, ExtError, ExtError2, ExtError3};
+use crate::errors::{Error, ExtError, ExtError2, ExtError3, ExtError5};
 
 /// Every co-admin permission, each backed by one `ahjoor_common::roles` role.
 const ALL_CO_ADMIN_PERMISSIONS: [CoAdminPermission; 7] = [
@@ -4775,6 +4778,8 @@ impl AhjoorContract {
             .instance()
             .set(&DataKey::ProposalCounter, &proposal_counter);
 
+        proposal_guard::on_create(&env, &creator, proposal_id);
+
         events::emit_prop_new(
             &env,
             proposal_id,
@@ -5332,6 +5337,8 @@ impl AhjoorContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Proposals, &proposals);
+            // Voting ended without quorum: the proposal expired.
+            proposal_guard::on_settle(&env, &proposal.creator, proposal_id, false);
             events::emit_prop_rej(
                 &env,
                 proposal_id,
@@ -5348,6 +5355,7 @@ impl AhjoorContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Proposals, &proposals);
+            proposal_guard::on_settle(&env, &proposal.creator, proposal_id, true);
             events::emit_prop_rej(
                 &env,
                 proposal_id,
@@ -5359,6 +5367,9 @@ impl AhjoorContract {
         }
 
         proposal.status = ProposalStatus::Approved;
+        // Quorum reached and passed: voting is over, so free the creator's
+        // slot and refund the deposit regardless of the execution path below.
+        proposal_guard::on_settle(&env, &proposal.creator, proposal_id, true);
 
         match proposal.proposal_type {
             ProposalType::PenaltyAppeal => {
@@ -5508,6 +5519,68 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    // ── Proposal spam controls (#1295, #1296) ────────────────────────────────
+
+    /// Admin: cap the number of proposals one member may have open at once.
+    /// 0 removes the cap.
+    pub fn set_max_open_proposals(env: Env, admin: Address, max_open: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_guard::set_max_open(&env, max_open);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_max_open_proposals(env: Env) -> u32 {
+        proposal_guard::max_open(&env)
+    }
+
+    /// Number of proposals `member` has created that are still open.
+    pub fn get_open_proposal_count(env: Env, member: Address) -> u32 {
+        proposal_guard::open_count(&env, &member)
+    }
+
+    /// Admin: set the deposit (in the group's base token) required to create
+    /// a proposal. 0 disables it. Applies to proposals created afterwards.
+    pub fn set_proposal_deposit(env: Env, admin: Address, amount: i128) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_guard::set_deposit_amount(&env, amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_proposal_deposit_amount(env: Env) -> i128 {
+        proposal_guard::deposit_amount(&env)
+    }
+
+    /// The deposit still held for `proposal_id`, if any.
+    pub fn get_proposal_deposit(env: Env, proposal_id: u32) -> Option<ProposalDeposit> {
+        proposal_guard::get_deposit(&env, proposal_id)
+    }
+
+    // ── Admin rotation (#1293) ───────────────────────────────────────────────
+
+    /// Admin: opt the group into rotating the admin role at every cycle start.
+    /// Only allowed while the group is still forming (round 0, nothing paid).
+    /// `order` defaults to the member list; banned, exited, removed or
+    /// suspended members are skipped when the role moves.
+    pub fn enable_admin_rotation(env: Env, admin: Address, order: Option<Vec<Address>>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        admin_rotation::enable(&env, order);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// The rotation order, or `None` if rotation is not enabled.
+    pub fn get_admin_rotation_order(env: Env) -> Option<Vec<Address>> {
+        admin_rotation::get_order(&env)
     }
 
     pub fn set_quorum_per_type(
@@ -13996,6 +14069,8 @@ mod test_group_freeze;
 mod test_group_split;
 mod test_new_features;
 mod test_no_confidence;
+#[cfg(test)]
+mod test_governance_controls;
 mod test_proxy;
 mod test_quorum;
 #[cfg(test)]
