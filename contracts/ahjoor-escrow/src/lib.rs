@@ -429,6 +429,8 @@ pub enum EscrowErrorExt6 {
     OnlySellerCanSetPayoutToken = 3,
     /// The preferred payout token's swap pair is not allowlisted in the token whitelist.
     PayoutTokenSwapPairNotAllowed = 4,
+    /// Only the admin may configure the fee treasury.
+    OnlyAdminCanSetFeeTreasury = 5,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1077,6 +1079,8 @@ pub enum DataKey3 {
     MaxSwapSlippageBps,
     /// #1248: escrow_id -> seller's preferred payout token (absent = pay the escrow token).
     PreferredPayoutToken(u32),
+    /// #1247: Instance: ahjoor-treasury contract that receives protocol fees. Absent = fees accrue for `withdraw_fees`.
+    FeeTreasury,
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -3772,17 +3776,7 @@ impl AhjoorEscrowContract {
         let protocol_fee = full_protocol_fee - sponsored_fee;
 
         if protocol_fee > 0 {
-            let token = escrow.token.clone();
-            let mut accrued: i128 = env
-                .storage()
-                .instance()
-                .get(&DataKey2::AccruedFees(token.clone()))
-                .unwrap_or(0);
-            accrued = accrued.checked_add(protocol_fee).expect("AccruedFees overflow");
-            env.storage()
-                .instance()
-                .set(&DataKey2::AccruedFees(token.clone()), &accrued);
-            events::emit_protocol_fee_paid(env, escrow_id, protocol_fee, env.current_contract_address());
+            Self::route_protocol_fee(env, escrow_id, &escrow.token, protocol_fee);
             Self::record_bounty_disbursement(env, escrow_id, protocol_fee);
         }
 
@@ -4795,16 +4789,7 @@ impl AhjoorEscrowContract {
         let returned = sponsorship.amount - covered;
 
         if covered > 0 {
-            let mut accrued: i128 = env
-                .storage()
-                .instance()
-                .get(&DataKey2::AccruedFees(token.clone()))
-                .unwrap_or(0);
-            accrued = accrued.checked_add(covered).expect("AccruedFees overflow");
-            env.storage()
-                .instance()
-                .set(&DataKey2::AccruedFees(token.clone()), &accrued);
-            events::emit_protocol_fee_paid(env, escrow_id, covered, env.current_contract_address());
+            Self::route_protocol_fee(env, escrow_id, token, covered);
         }
         if returned > 0 {
             let client = token::Client::new(env, token);
@@ -4820,6 +4805,31 @@ impl AhjoorEscrowContract {
         );
         Self::mark_sponsorship_settled(env, escrow_id, sponsorship);
         covered
+    }
+
+    /// #1247: Routes `amount` of protocol fee earned on `escrow_id`. With a fee
+    /// treasury configured it is transferred there now; otherwise it accrues for
+    /// `withdraw_fees`.
+    fn route_protocol_fee(env: &Env, escrow_id: u32, token: &Address, amount: i128) {
+        let this = env.current_contract_address();
+        match env.storage().instance().get::<DataKey3, Address>(&DataKey3::FeeTreasury) {
+            Some(treasury) => {
+                token::Client::new(env, token).transfer(&this, &treasury, &amount);
+                events::emit_protocol_fee_paid(env, escrow_id, amount, treasury);
+            }
+            None => {
+                let mut accrued: i128 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey2::AccruedFees(token.clone()))
+                    .unwrap_or(0);
+                accrued = accrued.checked_add(amount).expect("AccruedFees overflow");
+                env.storage()
+                    .instance()
+                    .set(&DataKey2::AccruedFees(token.clone()), &accrued);
+                events::emit_protocol_fee_paid(env, escrow_id, amount, this);
+            }
+        }
     }
 
     /// Settles a sponsorship on release: the fee at the current rate is taken
@@ -4840,6 +4850,28 @@ impl AhjoorEscrowContract {
     /// cancelled or fully refunded.
     fn refund_fee_sponsorship(env: &Env, escrow_id: u32, token: &Address) {
         Self::consume_fee_sponsorship(env, escrow_id, token, 0);
+    }
+
+    /// #1247: Admin sets (or clears with `None`) the ahjoor-treasury contract that
+    /// receives protocol fees. When set, fees are transferred to it at release time
+    /// instead of accruing for `withdraw_fees`.
+    pub fn set_fee_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetFeeTreasury);
+
+        match treasury {
+            Some(treasury) => env.storage().instance().set(&DataKey3::FeeTreasury, &treasury),
+            None => env.storage().instance().remove(&DataKey3::FeeTreasury),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1247: Get the configured fee treasury, if any.
+    pub fn get_fee_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::FeeTreasury)
     }
 
     /// Get accumulated protocol fees for a given token.
