@@ -531,6 +531,7 @@ const MIN_INSTALLMENTS: u32 = 2;
 const MAX_INSTALLMENTS: u32 = 12;
 
 mod events;
+mod refund_multisig;
 mod reputation;
 
 /// Merchant refund policy for on-chain validation (#320)
@@ -1543,6 +1544,20 @@ impl AhjoorRefundContract {
             events::emit_evidence_period_expired(&env, refund_id, refund.merchant.clone());
         }
 
+        // #1284: Above the merchant's multisig threshold, a merchant key or delegate
+        // only records its approval; the refund stays pending until enough approvers
+        // have approved. Admin approvals are not gated.
+        if !is_admin {
+            if let Some(policy) =
+                refund_multisig::policy_for_amount(&env, &refund.merchant, refund.amount)
+            {
+                if !refund_multisig::record_approval(&env, &policy, refund_id, &admin) {
+                    Self::save_refund(&env, &refund);
+                    return;
+                }
+            }
+        }
+
         refund.status = RefundStatus::Approved;
         refund.approved_at = Some(env.ledger().timestamp());
         Self::apply_restocking_fee(&env, &mut refund);
@@ -1724,6 +1739,9 @@ impl AhjoorRefundContract {
         if amount <= 0 {
             panic!("Refund amount must be positive");
         }
+        // #1284: A merchant-initiated refund is paid out immediately, so it cannot
+        // be used to bypass the merchant's multisig threshold.
+        refund_multisig::require_below_threshold(&env, &merchant, amount);
 
         let payment_contract_addr: Address = env
             .storage()
@@ -1931,6 +1949,17 @@ impl AhjoorRefundContract {
             && refund.status != RefundStatus::EvidencePeriodExpired
         {
             panic!("Refund is not in a state that can be approved as voucher");
+        }
+
+        // #1284: Same multisig gate as `approve_refund`; admin is not gated.
+        if !is_admin {
+            if let Some(policy) =
+                refund_multisig::policy_for_amount(&env, &refund.merchant, refund.amount)
+            {
+                if !refund_multisig::record_approval(&env, &policy, refund_id, &admin) {
+                    return;
+                }
+            }
         }
 
         if credit_amount <= 0 {
@@ -2201,6 +2230,8 @@ impl AhjoorRefundContract {
         if refund.status != RefundStatus::Requested {
             panic!("Refund has already been acted on");
         }
+        // #1284: Auto-approval is not a multisig approval; large refunds stay pending.
+        refund_multisig::require_below_threshold(&env, &refund.merchant, refund.amount);
 
         let dispute_window: u64 = env
             .storage()
@@ -7865,6 +7896,8 @@ impl AhjoorRefundContract {
         {
             panic!("MerchantAutoApprovalExempt");
         }
+        // #1284: Auto-approval is not a multisig approval; large refunds stay pending.
+        refund_multisig::require_below_threshold(&env, &refund.merchant, refund.amount);
 
         let now_ledger = env.ledger().sequence();
         if now_ledger < refund.auto_approval_deadline_ledger {
@@ -8604,6 +8637,9 @@ mod test_fraud_score;
 
 #[cfg(test)]
 mod test_reason_auto_approve;
+
+#[cfg(test)]
+mod test_refund_multisig;
 
 #[cfg(test)]
 mod test_delegate_caps;
