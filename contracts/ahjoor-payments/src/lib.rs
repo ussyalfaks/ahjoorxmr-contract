@@ -749,6 +749,29 @@ pub struct DisputeEvidenceRecord {
     pub resolution_note_hash: Option<BytesN<32>>,
 }
 
+/// Admin-configured dispute-ratio policy (#1270). `threshold_bps == 0` disables flagging.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeRatioConfig {
+    /// Flag when disputes / (disputes + completed) reaches this many basis points.
+    pub threshold_bps: u32,
+    /// Minimum disputes + completed payments before the threshold applies.
+    pub min_sample_size: u32,
+    /// Suspension length applied on flagging; 0 = flag only.
+    pub auto_suspend_seconds: u64,
+}
+
+/// Merchant dispute ratio snapshot (#1270).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantDisputeRatio {
+    pub disputes: u32,
+    pub completed: u32,
+    /// disputes / (disputes + completed) in basis points; 0 when there is no sample.
+    pub ratio_bps: u32,
+    pub flagged: bool,
+}
+
 /// Cooling-off configuration for a payment (#309)
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1374,6 +1397,14 @@ pub enum DataKey3 {
     /// Persistent: seats queued for removal at next period start
     /// (plan_id → Vec<Address>).
     PlanPendingSeatRemoval(u32),
+
+    // --- Dispute ratio keys (#1270) ---
+    /// Instance: admin-configured dispute-ratio threshold policy.
+    DisputeRatioConfig,
+    /// Persistent: lifetime count of disputes opened against a merchant.
+    MerchantDisputeCount(Address),
+    /// Persistent: set once a merchant's dispute ratio has exceeded the threshold.
+    MerchantDisputeFlagged(Address),
 }
 
 /// Per-merchant sales-tax configuration.
@@ -2683,6 +2714,8 @@ impl AhjoorPaymentsContract {
         events::emit_payment_disputed(&env, payment_id, customer, reason);
         events::emit_payment_status_changed(&env, payment_id, old_status, PaymentStatus::Disputed);
 
+        Self::record_merchant_dispute(&env, &payment.merchant);
+
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -3607,6 +3640,63 @@ impl AhjoorPaymentsContract {
         env.storage()
             .instance()
             .set(&DataKey::MaxBatchSize, &new_size);
+    }
+
+    /// Admin sets the dispute-ratio policy (#1270). `threshold_bps == 0` disables flagging;
+    /// `auto_suspend_seconds == 0` flags without suspending.
+    pub fn set_dispute_ratio_config(
+        env: Env,
+        admin: Address,
+        threshold_bps: u32,
+        min_sample_size: u32,
+        auto_suspend_seconds: u64,
+    ) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic!("Only admin can set dispute ratio config");
+        }
+        if threshold_bps > 10_000 {
+            panic!("Dispute ratio threshold must be at most 10000 bps");
+        }
+
+        env.storage().instance().set(
+            &DataKey3::DisputeRatioConfig,
+            &DisputeRatioConfig {
+                threshold_bps,
+                min_sample_size,
+                auto_suspend_seconds,
+            },
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_dispute_ratio_config(env: Env) -> Option<DisputeRatioConfig> {
+        env.storage().instance().get(&DataKey3::DisputeRatioConfig)
+    }
+
+    /// Merchant dispute ratio: disputes vs. disputes + completed payments (#1270).
+    pub fn get_merchant_dispute_ratio(env: Env, merchant: Address) -> MerchantDisputeRatio {
+        let disputes = Self::load_merchant_dispute_count(&env, &merchant);
+        let completed = Self::load_merchant_stats(&env, &merchant).payments_completed;
+        let flagged = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MerchantDisputeFlagged(merchant))
+            .unwrap_or(false);
+        MerchantDisputeRatio {
+            disputes,
+            completed,
+            ratio_bps: Self::dispute_ratio_bps(disputes, completed),
+            flagged,
+        }
     }
 
     pub fn set_dispute_timeout(env: Env, timeout: u64) {
@@ -9549,6 +9639,107 @@ impl AhjoorPaymentsContract {
         );
     }
 
+    fn load_merchant_dispute_count(env: &Env, merchant: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::MerchantDisputeCount(merchant.clone()))
+            .unwrap_or(0)
+    }
+
+    /// disputes / (disputes + completed) in basis points; 0 when there is no sample.
+    fn dispute_ratio_bps(disputes: u32, completed: u32) -> u32 {
+        let sample = disputes as u64 + completed as u64;
+        if sample == 0 {
+            return 0;
+        }
+        (disputes as u64 * 10_000 / sample) as u32
+    }
+
+    /// Counts a newly opened dispute against the merchant. If the merchant's
+    /// ratio now meets the admin threshold (and the sample is large enough),
+    /// flags the merchant, optionally suspends it, and emits an event (#1270).
+    fn record_merchant_dispute(env: &Env, merchant: &Address) {
+        let disputes = Self::load_merchant_dispute_count(env, merchant) + 1;
+        let count_key = DataKey3::MerchantDisputeCount(merchant.clone());
+        env.storage().persistent().set(&count_key, &disputes);
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let config: DisputeRatioConfig =
+            match env.storage().instance().get(&DataKey3::DisputeRatioConfig) {
+                Some(config) => config,
+                None => return,
+            };
+        let flag_key = DataKey3::MerchantDisputeFlagged(merchant.clone());
+        if config.threshold_bps == 0
+            || env
+                .storage()
+                .persistent()
+                .get::<_, bool>(&flag_key)
+                .unwrap_or(false)
+        {
+            return;
+        }
+
+        let completed = Self::load_merchant_stats(env, merchant).payments_completed;
+        if (disputes as u64 + completed as u64) < config.min_sample_size as u64 {
+            return;
+        }
+        let ratio_bps = Self::dispute_ratio_bps(disputes, completed);
+        if ratio_bps < config.threshold_bps {
+            return;
+        }
+
+        env.storage().persistent().set(&flag_key, &true);
+        env.storage().persistent().extend_ttl(
+            &flag_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let mut auto_suspended = false;
+        if config.auto_suspend_seconds > 0 {
+            let status_key = DataKey2::MerchantStatus(merchant.clone());
+            let status: MerchantStatus = env
+                .storage()
+                .persistent()
+                .get(&status_key)
+                .unwrap_or(MerchantStatus::Active);
+            // A ban is permanent; never downgrade it to a suspension.
+            if status != MerchantStatus::Banned {
+                let expiry = env.ledger().timestamp() + config.auto_suspend_seconds;
+                let expiry_key = DataKey2::MerchantSuspensionExpiry(merchant.clone());
+                env.storage()
+                    .persistent()
+                    .set(&status_key, &MerchantStatus::Suspended);
+                env.storage().persistent().set(&expiry_key, &expiry);
+                env.storage().persistent().extend_ttl(
+                    &status_key,
+                    PERSISTENT_LIFETIME_THRESHOLD,
+                    PERSISTENT_BUMP_AMOUNT,
+                );
+                env.storage().persistent().extend_ttl(
+                    &expiry_key,
+                    PERSISTENT_LIFETIME_THRESHOLD,
+                    PERSISTENT_BUMP_AMOUNT,
+                );
+                auto_suspended = true;
+            }
+        }
+
+        events::emit_merchant_dispute_ratio_flagged(
+            env,
+            merchant.clone(),
+            disputes,
+            completed,
+            ratio_bps,
+            auto_suspended,
+        );
+    }
+
     fn inc_merchant_failed(env: &Env, merchant: &Address) {
         let key = DataKey2::MerchantSummary(merchant.clone());
         let mut summary: MerchantSummary =
@@ -13644,6 +13835,7 @@ impl AhjoorPaymentsContract {
 
 #[cfg(test)]
 mod test_disputes_by_merchant;
+mod test_dispute_ratio;
 
 #[cfg(test)]
 mod test_settlement_batches;
