@@ -459,6 +459,10 @@ pub enum DataKey3 {
     DelegateDailyCap(Address, Address),
     /// #1283: Delegate approvals inside the rolling window: (merchant, delegate) → Vec<(ledger timestamp, amount)>.
     DelegateDailyApprovals(Address, Address),
+    /// #1282: Admin-configured appeal fee: (token, amount). Absent or amount 0 = no fee.
+    AppealFee,
+    /// #1282: Appeal fee paid for one refund: (token, amount). Removed once the appeal is resolved.
+    AppealFeePaid(u32),
 }
 
 /// #1283: Typed errors returned by the refund contract.
@@ -3761,6 +3765,32 @@ impl AhjoorRefundContract {
             panic!("Appeal window has expired");
         }
 
+        // #1282: Collect the appeal fee up front. It is refunded by
+        // `resolve_appeal` if the appeal succeeds, otherwise forfeited.
+        if let Some((fee_token, fee_amount)) = env
+            .storage()
+            .instance()
+            .get::<DataKey3, (Address, i128)>(&DataKey3::AppealFee)
+        {
+            if fee_amount > 0 {
+                token::Client::new(&env, &fee_token).transfer(
+                    &customer,
+                    &env.current_contract_address(),
+                    &fee_amount,
+                );
+                env.storage().persistent().set(
+                    &DataKey3::AppealFeePaid(refund_id),
+                    &(fee_token.clone(), fee_amount),
+                );
+                env.storage().persistent().extend_ttl(
+                    &DataKey3::AppealFeePaid(refund_id),
+                    PERSISTENT_LIFETIME_THRESHOLD,
+                    PERSISTENT_BUMP_AMOUNT,
+                );
+                events::emit_appeal_fee_collected(&env, refund_id, fee_token, fee_amount);
+            }
+        }
+
         refund.status = RefundStatus::UnderAppeal;
 
         env.storage()
@@ -3907,6 +3937,38 @@ impl AhjoorRefundContract {
             }
         }
 
+        // #1282: Appeal fee is refunded to the customer if the appeal succeeded,
+        // otherwise forfeited to the fee recipient (treasury).
+        if let Some((fee_token, fee_amount)) = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, (Address, i128)>(&DataKey3::AppealFeePaid(refund_id))
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey3::AppealFeePaid(refund_id));
+
+            let fee_client = token::Client::new(&env, &fee_token);
+            let recipient = if approve {
+                Some(refund.customer.clone())
+            } else {
+                env.storage()
+                    .instance()
+                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
+            };
+
+            if let Some(recipient) = recipient {
+                fee_client.transfer(&env.current_contract_address(), &recipient, &fee_amount);
+                events::emit_appeal_fee_settled(
+                    &env,
+                    refund_id,
+                    fee_token,
+                    fee_amount,
+                    approve,
+                );
+            }
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::Refund(refund_id), &refund);
@@ -3929,6 +3991,30 @@ impl AhjoorRefundContract {
             .instance()
             .get(&DataKey::AppealWindow)
             .expect("Appeal window not configured")
+    }
+
+    /// #1282: Admin sets the fee (in `fee_token`) a customer pays to appeal.
+    /// Refunded if the appeal succeeds, forfeited to the fee recipient otherwise.
+    /// `amount = 0` disables the fee. Requires a fee recipient when enabled.
+    pub fn set_appeal_fee(env: Env, admin: Address, fee_token: Address, amount: i128) {
+        Self::require_admin(&env, &admin);
+        if amount < 0 {
+            panic!("Appeal fee cannot be negative");
+        }
+        if amount > 0 && !env.storage().instance().has(&DataKey::FeeRecipient) {
+            panic!("Fee recipient must be set before enabling appeal fee");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::AppealFee, &(fee_token, amount));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1282: Get the configured appeal fee as `(token, amount)`, if any.
+    pub fn get_appeal_fee(env: Env) -> Option<(Address, i128)> {
+        env.storage().instance().get(&DataKey3::AppealFee)
     }
 
     // -------------------------------------------------------------------------
@@ -8737,6 +8823,9 @@ mod test_delegates;
 
 #[cfg(test)]
 mod test_appeal;
+
+#[cfg(test)]
+mod test_appeal_fee;
 
 #[cfg(test)]
 mod test_restocking_fee;

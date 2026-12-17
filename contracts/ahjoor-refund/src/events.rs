@@ -1771,3 +1771,37 @@ pub fn emit_refund_swap_failed(
 ) {
     RefundSwapFailed { refund_id, token, preferred_token, amount, reason }.publish(e);
 }
+
+/// #1282: Customer paid the appeal fee when appealing a rejected refund.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AppealFeeCollected {
+    pub refund_id: u32,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_appeal_fee_collected(e: &Env, refund_id: u32, token: Address, amount: i128) {
+    AppealFeeCollected { refund_id, token, amount }.publish(e);
+}
+
+/// #1282: Appeal fee settled. `refunded` = true: paid back to the customer;
+/// false: forfeited to the fee recipient.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AppealFeeSettled {
+    pub refund_id: u32,
+    pub token: Address,
+    pub amount: i128,
+    pub refunded: bool,
+}
+
+pub fn emit_appeal_fee_settled(
+    e: &Env,
+    refund_id: u32,
+    token: Address,
+    amount: i128,
+    refunded: bool,
+) {
+    AppealFeeSettled { refund_id, token, amount, refunded }.publish(e);
+}
