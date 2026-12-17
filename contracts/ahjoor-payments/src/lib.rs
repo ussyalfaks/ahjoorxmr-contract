@@ -1448,11 +1448,17 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// #1262: Instance: reputation registry that dispute outcomes are reported to.
+    /// Absent = reporting disabled.
+    ReputationRegistry,
+    /// #1262: Persistent: lifetime count of disputes a party (customer or merchant) has lost.
+    DisputesLost(Address),
 }
 
 mod price_quotes;
 mod security_deposits;
 mod settlement_batches;
+mod reputation;
 pub use price_quotes::{OraclePricedPayment, PriceQuote};
 pub use security_deposits::{SecurityDeposit, SecurityDepositStatus};
 pub use settlement_batches::{PaymentSettlementBatch, MAX_SETTLEMENT_BATCH_PAGE_SIZE};
@@ -2891,6 +2897,16 @@ impl AhjoorPaymentsContract {
 
         events::emit_dispute_resolved(&env, payment_id, release_to_merchant, admin);
         events::emit_payment_status_changed(&env, payment_id, old_status, payment.status);
+
+        // #1262: the losing party gets a reputation signal. A customer who
+        // loses reports their dispute history; a merchant who loses reports a
+        // chargeback.
+        let loser = if release_to_merchant {
+            payment.customer.clone()
+        } else {
+            payment.merchant.clone()
+        };
+        reputation::report_lost_dispute(&env, &loser);
 
         env.storage()
             .instance()
@@ -7565,6 +7581,19 @@ impl AhjoorPaymentsContract {
 
     pub fn get_pause_registry(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey4::PauseRegistry)
+    }
+
+    /// #1262: Admin sets (or clears with `None`) the cross-contract reputation
+    /// registry that the losing party of each resolved dispute is reported to.
+    /// This contract must be allowlisted as a source in the registry for
+    /// reports to be recorded; a rejected report never blocks a resolution.
+    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        reputation::set_registry(&env, &registry);
+    }
+
+    pub fn get_reputation_registry(env: Env) -> Option<Address> {
+        reputation::registry(&env)
     }
 
     // --- Merchant Withdrawal Queue (#126) ---
