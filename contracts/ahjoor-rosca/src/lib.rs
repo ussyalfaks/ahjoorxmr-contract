@@ -7108,6 +7108,22 @@ impl AhjoorContract {
         }
     }
 
+    /// Admin: set (or clear) the `ahjoor-treasury` contract that protocol fees
+    /// are routed to. When set it takes precedence over `fee_recipient`.
+    pub fn set_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        match treasury {
+            Some(t) => env.storage().instance().set(&DataKey6::Treasury, &t),
+            None => env.storage().instance().remove(&DataKey6::Treasury),
+        }
+    }
+
+    /// Get the `ahjoor-treasury` address protocol fees are routed to, if set.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey6::Treasury)
+    }
+
     /// Admin: set (or clear) the global `ahjoor-pause-registry`. While the
     /// registry is paused, state changes are blocked here as well.
     pub fn set_pause_registry(env: Env, admin: Address, registry: Option<Address>) {

@@ -117,10 +117,12 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
         .instance()
         .get(&DataKey::FeeBps)
         .unwrap_or(0);
-    let fee_recipient_opt: Option<Address> = env
+    // Protocol fees go to the treasury when one is set, otherwise to the fee recipient.
+    let fee_destination: Option<Address> = env
         .storage()
         .instance()
-        .get(&DataKey2::FeeRecipient);
+        .get(&crate::types::DataKey6::Treasury)
+        .or_else(|| env.storage().instance().get(&DataKey2::FeeRecipient));
 
     // Apply reputation-gated fee discount if the payout recipient's credit score
     // meets the configured threshold.
@@ -300,7 +302,7 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
 
         if balance > 0 {
             // Calculate protocol fee (already adjusted for reputation discount)
-            let fee_amount = if effective_fee_bps > 0 && fee_recipient_opt.is_some() {
+            let fee_amount = if effective_fee_bps > 0 && fee_destination.is_some() {
                 (balance * (effective_fee_bps as i128)) / 10_000
             } else {
                 0
@@ -362,7 +364,7 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
 
             // Transfer fee to fee recipient
             if fee_amount > 0 {
-                if let Some(fee_recipient) = fee_recipient_opt.clone() {
+                if let Some(fee_recipient) = fee_destination.clone() {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     
                     // Emit fee collected event (only for base token to avoid duplicates)

@@ -1345,6 +1345,11 @@ pub enum DataKey6 {
     /// u32 — admin commission in basis points deducted from each round payout.
     /// Absent = 0 (no commission).
     AdminCommissionBps,
+
+    // ── Protocol Fee Treasury ────────────────────────────────────────────────
+    /// Address — `ahjoor-treasury` contract that round protocol fees are routed
+    /// to. Absent = fees go to `FeeRecipient` (unchanged behaviour).
+    Treasury,
 }
 
 // ── Cross-Group Member Obligations ────────────────────────────────────────────
