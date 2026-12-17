@@ -951,6 +951,7 @@ dependencies = [
  "ahjoor-payments",
  "ahjoor-refund",
  "ahjoor-rosca",
+ "ahjoor-treasury",
  "soroban-sdk",
 ]
 

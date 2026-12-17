@@ -468,10 +468,11 @@ pub mod escrow {
 
 pub mod refund {
     /// See [`crate::rosca::COUNT`] for why this exists.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     // Refund contract uses panic! rather than a contracterror enum;
     // these codes are the off-chain namespace assignments for future migration.
+    // Exception: `RefundError` (contracterror) carries the on-chain discriminant below.
     pub const ALREADY_INITIALIZED: u32             = 4001;
     pub const FEE_EXCEEDS_MAXIMUM: u32             = 4002;
     pub const AMOUNT_MUST_BE_POSITIVE: u32         = 4003;
@@ -480,6 +481,7 @@ pub mod refund {
     pub const PAYMENT_NOT_FOUND: u32               = 4006;
     pub const PAYMENT_NOT_COMPLETED: u32           = 4007;
     pub const EXCEEDS_REFUNDABLE_AMOUNT: u32       = 4008;
+    pub const DELEGATE_DAILY_CAP_EXCEEDED: u32     = 4009;
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +927,7 @@ pub static ALL_ERRORS: &[ErrorEntry] = &[
     ErrorEntry { code: escrow::ONLY_SUBMITTED_MILESTONE_CAN_BE_REJECTED, name: "OnlySubmittedMilestoneCanBeRejected", contract: "ahjoor-escrow" },
     ErrorEntry { code: escrow::ONLY_LOSING_PARTY_CAN_FLAG_RESOLUTION_ERROR, name: "OnlyLosingPartyCanFlagResolutionError", contract: "ahjoor-escrow" },
 
-    // refund (8 entries — must match refund::COUNT)
+    // refund (9 entries — must match refund::COUNT)
     ErrorEntry { code: refund::ALREADY_INITIALIZED, name: "AlreadyInitialized", contract: "ahjoor-refund" },
     ErrorEntry { code: refund::FEE_EXCEEDS_MAXIMUM, name: "FeeExceedsMaximum", contract: "ahjoor-refund" },
     ErrorEntry { code: refund::AMOUNT_MUST_BE_POSITIVE, name: "AmountMustBePositive", contract: "ahjoor-refund" },
@@ -934,6 +936,7 @@ pub static ALL_ERRORS: &[ErrorEntry] = &[
     ErrorEntry { code: refund::PAYMENT_NOT_FOUND, name: "PaymentNotFound", contract: "ahjoor-refund" },
     ErrorEntry { code: refund::PAYMENT_NOT_COMPLETED, name: "PaymentNotCompleted", contract: "ahjoor-refund" },
     ErrorEntry { code: refund::EXCEEDS_REFUNDABLE_AMOUNT, name: "ExceedsRefundableAmount", contract: "ahjoor-refund" },
+    ErrorEntry { code: refund::DELEGATE_DAILY_CAP_EXCEEDED, name: "DelegateDailyCapExceeded", contract: "ahjoor-refund" },
 
     // whitelist (8 entries — must match whitelist::COUNT)
     ErrorEntry { code: whitelist::NOT_INITIALIZED, name: "NotInitialized", contract: "ahjoor-token-whitelist" },

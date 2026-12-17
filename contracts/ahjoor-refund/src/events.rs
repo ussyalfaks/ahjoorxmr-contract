@@ -1532,6 +1532,31 @@ pub fn emit_delegate_limit_set(
     .publish(e);
 }
 
+// --- #1283: Per-delegate rolling daily approval cap ---
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct DelegateDailyCapSet {
+    pub merchant: Address,
+    pub delegate: Address,
+    /// None = the daily cap was cleared.
+    pub daily_cap: Option<i128>,
+}
+
+pub fn emit_delegate_daily_cap_set(
+    e: &Env,
+    merchant: Address,
+    delegate: Address,
+    daily_cap: Option<i128>,
+) {
+    DelegateDailyCapSet {
+        merchant,
+        delegate,
+        daily_cap,
+    }
+    .publish(e);
+}
+
 // --- #1176: Approval revocation ---
 
 /// Event: merchant revoked an approval; the customer may appeal until `appeal_deadline`.
@@ -1745,4 +1770,38 @@ pub fn emit_refund_swap_failed(
     reason: Symbol,
 ) {
     RefundSwapFailed { refund_id, token, preferred_token, amount, reason }.publish(e);
+}
+
+/// #1282: Customer paid the appeal fee when appealing a rejected refund.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AppealFeeCollected {
+    pub refund_id: u32,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_appeal_fee_collected(e: &Env, refund_id: u32, token: Address, amount: i128) {
+    AppealFeeCollected { refund_id, token, amount }.publish(e);
+}
+
+/// #1282: Appeal fee settled. `refunded` = true: paid back to the customer;
+/// false: forfeited to the fee recipient.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AppealFeeSettled {
+    pub refund_id: u32,
+    pub token: Address,
+    pub amount: i128,
+    pub refunded: bool,
+}
+
+pub fn emit_appeal_fee_settled(
+    e: &Env,
+    refund_id: u32,
+    token: Address,
+    amount: i128,
+    refunded: bool,
+) {
+    AppealFeeSettled { refund_id, token, amount, refunded }.publish(e);
 }
