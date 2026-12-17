@@ -87,6 +87,8 @@ const DEFAULT_MAX_BATCH_SIZE: u32 = 20;
 const MAX_INVOICE_LINE_ITEMS: u32 = 20;
 const MAX_SETTLEMENT_BATCH_SIZE: u32 = 50;
 const DEFAULT_DISPUTE_TIMEOUT: u64 = 7 * 24 * 60 * 60; // 7 days in seconds
+/// Default cap on concurrently open (Disputed) disputes per customer; admin-configurable.
+const DEFAULT_MAX_OPEN_DISPUTES_PER_CUSTOMER: u32 = 5;
 /// Default rate limit: effectively disabled until admin configures stricter values.
 const DEFAULT_RATE_LIMIT_MAX_PAYMENTS: u32 = u32::MAX;
 const DEFAULT_RATE_LIMIT_WINDOW_SIZE_LEDGERS: u32 = 1;
@@ -364,6 +366,8 @@ pub enum ExtError2 {
     DeductionsExceedDeposit = 122,
     /// #1167: caller is not the contract admin.
     NotAdmin = 123,
+    /// Customer already has the maximum number of open disputes (#1271).
+    DisputeCapExceeded = 124,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -1346,6 +1350,10 @@ pub enum DataKey3 {
     PayoutChangeDelayLedgers,
     /// #1051: Persistent: merchant's rolling reserve config
     RollingReserveConfig(Address),
+    /// #1271: Instance: admin-configured cap on open disputes per customer
+    MaxOpenDisputesPerCustomer,
+    /// #1271: Persistent: number of open (Disputed) disputes per customer
+    OpenDisputeCount(Address),
     /// #1051: Persistent: merchant's held reserve buckets (Vec<ReserveBucket>)
     RollingReserveBuckets(Address),
     /// #1051: Persistent: refunds drawn from the merchant's reserve (Vec<ReserveDrawdown>)
@@ -2652,6 +2660,13 @@ impl AhjoorPaymentsContract {
             panic!("Only pending or authorized payments can be disputed");
         }
 
+        // #1271: cap concurrent open disputes per customer so one customer cannot lock many merchant payments.
+        let open_disputes = Self::get_open_dispute_count(env.clone(), customer.clone());
+        if open_disputes >= Self::get_max_open_disputes_per_customer(env.clone()) {
+            panic_with_error!(&env, ExtError2::DisputeCapExceeded);
+        }
+        Self::set_open_dispute_count(&env, &customer, open_disputes + 1);
+
         let old_status = payment.status;
         payment.status = PaymentStatus::Disputed;
 
@@ -2723,6 +2738,7 @@ impl AhjoorPaymentsContract {
 
         let client = token::Client::new(&env, &payment.token);
         let old_status = payment.status;
+        Self::release_open_dispute(&env, &payment.customer);
 
         let is_split_payment = env
             .storage()
@@ -3625,6 +3641,27 @@ impl AhjoorPaymentsContract {
         env.storage()
             .instance()
             .set(&DataKey::DisputeTimeout, &timeout);
+    }
+
+    /// Admin sets the maximum number of open (Disputed) disputes a single customer may hold (#1271).
+    pub fn set_max_open_disputes_per_customer(env: Env, admin: Address, max: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic!("Only admin can set max open disputes");
+        }
+        if max == 0 {
+            panic!("Max open disputes must be positive");
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxOpenDisputesPerCustomer, &max);
     }
 
     /// Admin updates the protocol fee. Maximum allowed is 500 bps (5%).
@@ -5134,6 +5171,22 @@ impl AhjoorPaymentsContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT)
     }
 
+    /// Current cap on open disputes per customer (#1271).
+    pub fn get_max_open_disputes_per_customer(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxOpenDisputesPerCustomer)
+            .unwrap_or(DEFAULT_MAX_OPEN_DISPUTES_PER_CUSTOMER)
+    }
+
+    /// Number of disputes the customer currently has open (#1271).
+    pub fn get_open_dispute_count(env: Env, customer: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::OpenDisputeCount(customer))
+            .unwrap_or(0)
+    }
+
     pub fn get_rate_limit_config(env: Env) -> RateLimitConfig {
         Self::get_rate_limit_config_internal(&env)
     }
@@ -5403,8 +5456,11 @@ impl AhjoorPaymentsContract {
         // #980: reverse the refund proportionally across split payees.
         Self::allocate_split_refund(&env, payment_id, refund_amount);
 
-        // If fully refunded, mark as Refunded
+        // If fully refunded, mark as Refunded (ending any open dispute, #1271)
         if payment.refunded_amount >= payment.amount {
+            if payment.status == PaymentStatus::Disputed {
+                Self::release_open_dispute(&env, &payment.customer);
+            }
             payment.status = PaymentStatus::Refunded;
         }
 
@@ -7404,6 +7460,9 @@ impl AhjoorPaymentsContract {
             }
 
             let old_status = payment.status;
+            if old_status == PaymentStatus::Disputed {
+                Self::release_open_dispute(&env, &payment.customer);
+            }
             payment.status = PaymentStatus::Expired;
             env.storage().persistent().set(&DataKey::Payment(payment_id), &payment);
             env.storage().persistent().extend_ttl(
@@ -7606,6 +7665,20 @@ impl AhjoorPaymentsContract {
     }
 
     // --- Internal Helpers ---
+
+    fn set_open_dispute_count(env: &Env, customer: &Address, count: u32) {
+        let key = DataKey3::OpenDisputeCount(customer.clone());
+        env.storage().persistent().set(&key, &count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    /// Frees one open-dispute slot for the customer once a dispute is no longer open (#1271).
+    fn release_open_dispute(env: &Env, customer: &Address) {
+        let count = Self::get_open_dispute_count(env.clone(), customer.clone());
+        Self::set_open_dispute_count(env, customer, count.saturating_sub(1));
+    }
 
     fn require_not_paused(env: &Env) {
         if env
@@ -12871,6 +12944,7 @@ impl AhjoorPaymentsContract {
         }
 
         let old_status = payment.status;
+        Self::release_open_dispute(&env, &payment.customer);
         let token_client = token::Client::new(&env, &payment.token);
 
         if merchant_wins {
@@ -13644,6 +13718,9 @@ impl AhjoorPaymentsContract {
 
 #[cfg(test)]
 mod test_disputes_by_merchant;
+
+#[cfg(test)]
+mod test_dispute_cap;
 
 #[cfg(test)]
 mod test_settlement_batches;
