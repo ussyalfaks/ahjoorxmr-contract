@@ -675,6 +675,42 @@ pub struct RefundApprovedByReasonRule {
     pub amount: i128,
 }
 
+/// Event: Merchant set the required evidence count for a reason code (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RequiredEvidenceSet {
+    pub merchant: Address,
+    pub reason_code: u32,
+    pub count: u32,
+}
+
+/// Event: Customer submitted evidence for their refund (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct CustomerEvidenceSubmitted {
+    pub refund_id: u32,
+    pub customer: Address,
+    pub count: u32,
+}
+
+pub fn emit_required_evidence_set(e: &Env, merchant: Address, reason_code: u32, count: u32) {
+    RequiredEvidenceSet {
+        merchant,
+        reason_code,
+        count,
+    }
+    .publish(e);
+}
+
+pub fn emit_customer_evidence_submitted(e: &Env, refund_id: u32, customer: Address, count: u32) {
+    CustomerEvidenceSubmitted {
+        refund_id,
+        customer,
+        count,
+    }
+    .publish(e);
+}
+
 pub fn emit_reason_auto_approve_set(e: &Env, merchant: Address, reason_code: u32, max_amount: i128) {
     ReasonAutoApproveSet {
         merchant,
