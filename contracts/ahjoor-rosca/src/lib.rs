@@ -6639,6 +6639,95 @@ impl AhjoorContract {
         }
     }
 
+    /// Cumulative cash position of `member` across all cycles, in the base
+    /// token. Reads existing storage only; see `MemberNetPosition` for how
+    /// each component is derived.
+    pub fn get_member_net_position(env: Env, member: Address) -> MemberNetPosition {
+        let contributed: i128 = env
+            .storage()
+            .instance()
+            .get::<_, Map<Address, i128>>(&DataKey::MemberCollected)
+            .unwrap_or(Map::new(&env))
+            .get(member.clone())
+            .unwrap_or(0);
+
+        let base_token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let payout_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey5::MemberPayoutCount(member.clone()))
+            .unwrap_or(0);
+        let mut received: i128 = 0;
+        for i in 0..payout_count {
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, MemberPayoutEntry>(&DataKey5::MemberPayoutEntry(member.clone(), i))
+            {
+                if entry.token == base_token {
+                    received += entry.amount;
+                }
+            }
+        }
+
+        let current_round: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentRound)
+            .unwrap_or(0);
+        let mut penalties: i128 = 0;
+        for round in 0..=current_round {
+            if let Some(record) = penalty_waiver::get_collected(&env, &member, round) {
+                if !record.refunded {
+                    penalties += record.amount;
+                }
+            }
+        }
+
+        let mut bonuses: i128 = env
+            .storage()
+            .instance()
+            .get::<_, Map<Address, i128>>(&DataKey::ClaimedRewards)
+            .unwrap_or(Map::new(&env))
+            .get(member.clone())
+            .unwrap_or(0);
+        for cycle in 0..=streak::current_cycle(&env) {
+            if let Some(allocation) = streak::get_allocation(&env, cycle) {
+                let claimed: bool = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey5::StreakClaimed(cycle, member.clone()))
+                    .unwrap_or(false);
+                if claimed {
+                    bonuses += allocation.per_member_amount;
+                }
+            }
+        }
+
+        let outstanding_loans: i128 = match env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey3::MemberOutstandingLoan(member.clone()))
+        {
+            Some(loan_id) if loan_id > 0 => env
+                .storage()
+                .persistent()
+                .get::<_, EmergencyLoan>(&DataKey3::EmergencyLoan(loan_id))
+                .map(|loan| loan.amount - loan.repaid_amount)
+                .unwrap_or(0),
+            _ => 0,
+        };
+
+        MemberNetPosition {
+            contributed,
+            received,
+            penalties,
+            bonuses,
+            outstanding_loans,
+            net: received + bonuses - contributed - penalties,
+        }
+    }
+
     /// Returns `(amount_contributed_so_far, amount_remaining)` for `member`
     /// in the current round.
     /// Returns the full MemberContributions map for the current round.
@@ -14026,6 +14115,7 @@ mod test_max_cycles;
 mod test_ban_list;
 mod test_upcoming_payouts;
 mod test_member_payout_history;
+mod test_member_net_position;
 mod test_hardship_reduction;
 mod test_late_contributions;
 pub use events::*;
