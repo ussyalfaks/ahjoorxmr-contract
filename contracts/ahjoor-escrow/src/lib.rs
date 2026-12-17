@@ -409,6 +409,10 @@ pub enum EscrowErrorExt5 {
     RefundNotYetAvailableBeforeDeadline = 44,
     /// #1257: fee discount tier has a score above the registry maximum or a discount above 100%.
     InvalidReputationFeeDiscountTier = 45,
+    /// #1255: buyer already holds the maximum number of open disputes.
+    MaxOpenDisputesPerBuyerReached = 46,
+    /// #1255: only the admin may set the max open disputes per buyer.
+    OnlyAdminCanSetMaxOpenDisputesPerBuyer = 47,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1056,6 +1060,10 @@ pub enum DataKey3 {
     RepFeeDiscountTiers,
     /// #1257: protocol fee discount (bps) locked in at escrow creation from the buyer's reputation.
     FeeDiscountBps(u32),
+    /// #1255: Instance: max open disputes a single buyer may hold (0 = unlimited, default).
+    MaxOpenDisputesPerBuyer,
+    /// #1255: Persistent: number of escrows in a dispute state held by a buyer.
+    BuyerOpenDisputeCount(Address),
 }
 
 /// #1257: A reputation tier for protocol fee discounts. A buyer whose registry
@@ -3407,6 +3415,14 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt::DisputeAmountOutOfRange);
         }
 
+        // #1255: cap the number of open disputes a single buyer may hold (0 = unlimited)
+        let max_open_disputes = Self::get_max_open_disputes_per_buyer(env.clone());
+        if max_open_disputes > 0
+            && Self::buyer_open_dispute_count(&env, &escrow.buyer) >= max_open_disputes
+        {
+            panic_with_error!(&env, EscrowErrorExt5::MaxOpenDisputesPerBuyerReached);
+        }
+
         // #150: Track buyer activity
         if caller == escrow.buyer {
             Self::update_last_buyer_action(&env, &escrow);
@@ -3433,8 +3449,8 @@ impl AhjoorEscrowContract {
         };
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, escrow.status);
-        
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
+
         // Record status transition in history
         Self::record_status_history(&env, escrow_id, escrow.status);
 
@@ -3540,7 +3556,7 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::CoolingOff;
             
             // #578: Update active dispute count (CoolingOff is not a dispute state)
-            Self::update_dispute_count(&env, old_status, EscrowStatus::CoolingOff);
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::CoolingOff);
             
             Self::record_status_history(&env, escrow_id, EscrowStatus::CoolingOff);
             Self::save_escrow(&env, escrow_id, &escrow);
@@ -3873,7 +3889,7 @@ impl AhjoorEscrowContract {
         };
         
         // #578: Update active dispute count
-        Self::update_dispute_count(env, old_status, escrow.status);
+        Self::update_dispute_count(env, &escrow.buyer, old_status, escrow.status);
         
         // Record status transition in history
         Self::record_status_history(env, escrow_id, escrow.status);
@@ -4154,7 +4170,7 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::Released;
             
             // #578: Update active dispute count
-            Self::update_dispute_count(&env, old_status, EscrowStatus::Released);
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Released);
             
             Self::record_status_history(&env, escrow_id, EscrowStatus::Released);
         } else {
@@ -4163,8 +4179,8 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::Refunded;
             
             // #578: Update active dispute count
-            Self::update_dispute_count(&env, old_status, EscrowStatus::Refunded);
-            
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Refunded);
+
             Self::record_status_history(&env, escrow_id, EscrowStatus::Refunded);
         }
 
@@ -4277,7 +4293,7 @@ impl AhjoorEscrowContract {
 
         let old_status = escrow.status;
         escrow.status = EscrowStatus::Resolved;
-        Self::update_dispute_count(&env, old_status, escrow.status);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
         Self::record_status_history(&env, escrow_id, escrow.status);
         Self::save_escrow(&env, escrow_id, &escrow);
         if let Some(mut dispute) = env
@@ -5902,7 +5918,7 @@ impl AhjoorEscrowContract {
         escrow_mut.status = EscrowStatus::Disputed;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Disputed);
+        Self::update_dispute_count(&env, &escrow_mut.buyer, old_status, EscrowStatus::Disputed);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::Disputed);
 
@@ -6130,7 +6146,7 @@ impl AhjoorEscrowContract {
         let old_status = escrow_mut.status;
         escrow_mut.status = EscrowStatus::Disputed;
 
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Disputed);
+        Self::update_dispute_count(&env, &escrow_mut.buyer, old_status, EscrowStatus::Disputed);
         Self::record_status_history(&env, escrow_id, EscrowStatus::Disputed);
 
         Self::save_escrow(&env, escrow_id, &escrow_mut);
@@ -9345,14 +9361,46 @@ impl AhjoorEscrowContract {
 
     /// #578: Update the active dispute count when an escrow status changes.
     /// Call this whenever escrow.status is updated.
-    fn update_dispute_count(env: &Env, old_status: EscrowStatus, new_status: EscrowStatus) {
+    /// #1255: also maintains the per-buyer open dispute count for `buyer`.
+    fn update_dispute_count(env: &Env, buyer: &Address, old_status: EscrowStatus, new_status: EscrowStatus) {
         let was_disputed = Self::is_dispute_status(old_status);
         let is_disputed = Self::is_dispute_status(new_status);
-        
+
         if !was_disputed && is_disputed {
             Self::increment_dispute_count(env);
+            Self::adjust_buyer_open_dispute_count(env, buyer, true);
         } else if was_disputed && !is_disputed {
             Self::decrement_dispute_count(env);
+            Self::adjust_buyer_open_dispute_count(env, buyer, false);
+        }
+    }
+
+    /// #1255: Number of open (dispute-state) escrows currently held by `buyer`.
+    fn buyer_open_dispute_count(env: &Env, buyer: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::BuyerOpenDisputeCount(buyer.clone()))
+            .unwrap_or(0)
+    }
+
+    /// #1255: Increment or decrement a buyer's open dispute count (saturating at zero).
+    fn adjust_buyer_open_dispute_count(env: &Env, buyer: &Address, increment: bool) {
+        let key = DataKey3::BuyerOpenDisputeCount(buyer.clone());
+        let current = Self::buyer_open_dispute_count(env, buyer);
+        let updated = if increment {
+            current + 1
+        } else {
+            current.saturating_sub(1)
+        };
+        if updated == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &updated);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
         }
     }
 
@@ -9988,6 +10036,40 @@ impl AhjoorEscrowContract {
             .unwrap_or(5_000)
     }
 
+    /// #1255: Admin sets the maximum number of open disputes a single buyer may hold.
+    /// 0 disables the cap (unlimited).
+    pub fn set_max_open_disputes_per_buyer(env: Env, admin: Address, max_open_disputes: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyAdminCanSetMaxOpenDisputesPerBuyer);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxOpenDisputesPerBuyer, &max_open_disputes);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1255: Returns the max open disputes per buyer (0 = unlimited, default).
+    pub fn get_max_open_disputes_per_buyer(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxOpenDisputesPerBuyer)
+            .unwrap_or(0)
+    }
+
+    /// #1255: Returns the number of open (dispute-state) escrows held by a buyer.
+    pub fn get_buyer_open_dispute_count(env: Env, buyer: Address) -> u32 {
+        Self::buyer_open_dispute_count(&env, &buyer)
+    }
+
 
     // ─── #219: Multi-Party Split Release ─────────────────────────────────────
 
@@ -10371,7 +10453,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Active;
 
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Active);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Active);
 
         Self::record_status_history(&env, escrow_id, EscrowStatus::Active);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10538,7 +10620,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Active;
 
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Active);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Active);
 
         Self::record_status_history(&env, escrow_id, EscrowStatus::Active);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10590,7 +10672,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::AwaitingBuyerVetoDecision;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::AwaitingBuyerVetoDecision);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::AwaitingBuyerVetoDecision);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::AwaitingBuyerVetoDecision);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10621,7 +10703,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Refunded;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Refunded);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Refunded);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::Refunded);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -11664,3 +11746,6 @@ mod test_escrow_details;
 
 #[cfg(test)]
 mod test_reputation_fee_discount;
+
+#[cfg(test)]
+mod test_buyer_dispute_cap;
