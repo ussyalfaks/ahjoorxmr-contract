@@ -407,6 +407,12 @@ pub enum EscrowErrorExt5 {
     OnlyBuyerOrArbiterCanRefundMultiAssetEscrow = 43,
     /// Multi-asset escrow: the buyer may only self-refund after the deadline has passed.
     RefundNotYetAvailableBeforeDeadline = 44,
+    /// #1257: fee discount tier has a score above the registry maximum or a discount above 100%.
+    InvalidReputationFeeDiscountTier = 45,
+    /// #1255: buyer already holds the maximum number of open disputes.
+    MaxOpenDisputesPerBuyerReached = 46,
+    /// #1255: only the admin may set the max open disputes per buyer.
+    OnlyAdminCanSetMaxOpenDisputesPerBuyer = 47,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1048,6 +1054,28 @@ pub enum DataKey3 {
     MultiAssetEscrowCounter,
     /// multi_asset_escrow_id -> MultiAssetEscrow
     MultiAssetEscrow(u32),
+    /// #1257: Instance: optional `ahjoor-common` reputation registry for buyer fee discounts.
+    ReputationRegistry,
+    /// #1257: Instance: reputation fee discount tiers (Vec<RepFeeDiscountTier>).
+    RepFeeDiscountTiers,
+    /// #1257: protocol fee discount (bps) locked in at escrow creation from the buyer's reputation.
+    FeeDiscountBps(u32),
+    /// #1255: Instance: max open disputes a single buyer may hold (0 = unlimited, default).
+    MaxOpenDisputesPerBuyer,
+    /// #1255: Persistent: number of escrows in a dispute state held by a buyer.
+    BuyerOpenDisputeCount(Address),
+    /// #1254: Instance: per-token protocol fee override (bps). Absent = global fee applies.
+    TokenProtocolFeeBps(Address),
+}
+
+/// #1257: A reputation tier for protocol fee discounts. A buyer whose registry
+/// combined score is at least `min_score` (0..=10_000) receives `discount_bps`
+/// off the protocol fee. The largest discount among the matching tiers applies.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepFeeDiscountTier {
+    pub min_score: u32,
+    pub discount_bps: u32,
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -1301,6 +1329,20 @@ pub struct EscrowManifest {
     pub token_whitelist_contract: Option<Address>,
     pub oracle_contract: Option<Address>,
     pub insurance_token: Option<Address>,
+}
+
+/// Aggregate view returned by `get_escrow_details`. Optional sub-records are
+/// `None` when the feature is absent for this escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowDetails {
+    pub escrow: Escrow,
+    pub status_history: Vec<(EscrowStatus, u64)>,
+    pub dispute: Option<Dispute>,
+    pub milestones: Option<Vec<Milestone>>,
+    pub inspector_report: Option<InspectorReport>,
+    pub release_schedule: Option<Vec<ReleaseTranche>>,
+    pub settlement_offer: Option<SettlementOffer>,
 }
 
 mod oracle {
@@ -2295,6 +2337,19 @@ impl AhjoorEscrowContract {
             top_up_history: Vec::new(env),
             top_up_acknowledged: true,
         };
+
+        // #1257: lock in the buyer's reputation-based protocol fee discount.
+        let fee_discount_bps = Self::reputation_fee_discount_bps(env, buyer);
+        if fee_discount_bps > 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey3::FeeDiscountBps(escrow_id), &fee_discount_bps);
+            env.storage().persistent().extend_ttl(
+                &DataKey3::FeeDiscountBps(escrow_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
 
         Self::save_escrow(env, escrow_id, &escrow);
 
@@ -3362,6 +3417,14 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt::DisputeAmountOutOfRange);
         }
 
+        // #1255: cap the number of open disputes a single buyer may hold (0 = unlimited)
+        let max_open_disputes = Self::get_max_open_disputes_per_buyer(env.clone());
+        if max_open_disputes > 0
+            && Self::buyer_open_dispute_count(&env, &escrow.buyer) >= max_open_disputes
+        {
+            panic_with_error!(&env, EscrowErrorExt5::MaxOpenDisputesPerBuyerReached);
+        }
+
         // #150: Track buyer activity
         if caller == escrow.buyer {
             Self::update_last_buyer_action(&env, &escrow);
@@ -3388,8 +3451,8 @@ impl AhjoorEscrowContract {
         };
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, escrow.status);
-        
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
+
         // Record status transition in history
         Self::record_status_history(&env, escrow_id, escrow.status);
 
@@ -3495,7 +3558,7 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::CoolingOff;
             
             // #578: Update active dispute count (CoolingOff is not a dispute state)
-            Self::update_dispute_count(&env, old_status, EscrowStatus::CoolingOff);
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::CoolingOff);
             
             Self::record_status_history(&env, escrow_id, EscrowStatus::CoolingOff);
             Self::save_escrow(&env, escrow_id, &escrow);
@@ -3703,11 +3766,7 @@ impl AhjoorEscrowContract {
             Self::record_bounty_disbursement(env, escrow_id, arbiter_fee);
         }
 
-        let fee_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProtocolFeeBps)
-            .unwrap_or(0);
+        let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id, &escrow.token);
         let full_protocol_fee = (escrow.amount * fee_bps as i128) / 10_000;
 
         // Fee sponsorship: a full refund to the buyer returns the sponsorship;
@@ -3832,7 +3891,7 @@ impl AhjoorEscrowContract {
         };
         
         // #578: Update active dispute count
-        Self::update_dispute_count(env, old_status, escrow.status);
+        Self::update_dispute_count(env, &escrow.buyer, old_status, escrow.status);
         
         // Record status transition in history
         Self::record_status_history(env, escrow_id, escrow.status);
@@ -4113,7 +4172,7 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::Released;
             
             // #578: Update active dispute count
-            Self::update_dispute_count(&env, old_status, EscrowStatus::Released);
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Released);
             
             Self::record_status_history(&env, escrow_id, EscrowStatus::Released);
         } else {
@@ -4122,8 +4181,8 @@ impl AhjoorEscrowContract {
             escrow.status = EscrowStatus::Refunded;
             
             // #578: Update active dispute count
-            Self::update_dispute_count(&env, old_status, EscrowStatus::Refunded);
-            
+            Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Refunded);
+
             Self::record_status_history(&env, escrow_id, EscrowStatus::Refunded);
         }
 
@@ -4236,7 +4295,7 @@ impl AhjoorEscrowContract {
 
         let old_status = escrow.status;
         escrow.status = EscrowStatus::Resolved;
-        Self::update_dispute_count(&env, old_status, escrow.status);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
         Self::record_status_history(&env, escrow_id, escrow.status);
         Self::save_escrow(&env, escrow_id, &escrow);
         if let Some(mut dispute) = env
@@ -4648,6 +4707,91 @@ impl AhjoorEscrowContract {
         (fee_bps, fee_recipient)
     }
 
+    /// #1254: Admin sets (`Some(fee_bps)`) or removes (`None`) a protocol fee override
+    /// for `token`. An override replaces the global fee for escrows in that token and
+    /// is bounded by the same maximum as `update_protocol_fee`.
+    pub fn set_token_protocol_fee_override(
+        env: Env,
+        admin: Address,
+        token: Address,
+        fee_bps: Option<u32>,
+    ) {
+        Self::require_admin(&env, &admin);
+        let key = DataKey3::TokenProtocolFeeBps(token);
+        match fee_bps {
+            Some(bps) => {
+                if bps > MAX_PROTOCOL_FEE_BPS {
+                    panic_with_error!(&env, EscrowErrorExt::FeeExceedsMaximum200Bps);
+                }
+                env.storage().instance().set(&key, &bps);
+            }
+            None => env.storage().instance().remove(&key),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1254: Protocol fee bps charged on escrows in `token`: the token's override if set,
+    /// otherwise the global protocol fee.
+    pub fn get_protocol_fee_for_token(env: Env, token: Address) -> u32 {
+        Self::protocol_fee_bps_for_token(&env, &token)
+    }
+
+    /// #1257: Admin sets (or clears with `None`) the reputation registry used to
+    /// discount buyers' protocol fees at escrow creation.
+    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        match registry {
+            Some(r) => env.storage().instance().set(&DataKey3::ReputationRegistry, &r),
+            None => env.storage().instance().remove(&DataKey3::ReputationRegistry),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_reputation_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::ReputationRegistry)
+    }
+
+    /// #1257: Admin sets the reputation fee discount tiers. An empty list disables
+    /// discounts. `min_score` must be within `0..=10_000` and `discount_bps` within
+    /// `0..=10_000`.
+    pub fn set_reputation_fee_discount_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<RepFeeDiscountTier>,
+    ) {
+        Self::require_admin(&env, &admin);
+        for tier in tiers.iter() {
+            if tier.min_score > ahjoor_common::reputation::MAX_SCORE || tier.discount_bps > 10_000 {
+                panic_with_error!(&env, EscrowErrorExt5::InvalidReputationFeeDiscountTier);
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::RepFeeDiscountTiers, &tiers);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_reputation_fee_discount_tiers(env: Env) -> Vec<RepFeeDiscountTier> {
+        env.storage()
+            .instance()
+            .get(&DataKey3::RepFeeDiscountTiers)
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// #1257: Protocol fee discount (bps) locked in for `escrow_id` at creation.
+    pub fn get_escrow_fee_discount_bps(env: Env, escrow_id: u32) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::FeeDiscountBps(escrow_id))
+            .unwrap_or(0)
+    }
+
     /// Sponsor the protocol fee for `escrow_id`. Transfers the expected fee
     /// (at the current fee rate) from `sponsor` into the contract so the fee is
     /// not deducted from the escrowed amount. An escrow can be sponsored once.
@@ -4670,11 +4814,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::FeeAlreadySponsored);
         }
 
-        let fee_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProtocolFeeBps)
-            .unwrap_or(0);
+        let fee_bps = Self::effective_protocol_fee_bps(&env, escrow_id, &escrow.token);
         let amount = (escrow.amount * fee_bps as i128) / 10_000;
         if amount <= 0 {
             panic_with_error!(&env, EscrowErrorExt5::NoProtocolFeeToSponsor);
@@ -4711,6 +4851,70 @@ impl AhjoorEscrowContract {
         env.storage()
             .persistent()
             .get(&DataKey3::FeeSponsorship(escrow_id))
+    }
+
+    /// #1254: Protocol fee bps for `token`: its override if set, otherwise the global fee.
+    fn protocol_fee_bps_for_token(env: &Env, token: &Address) -> u32 {
+        match env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey3::TokenProtocolFeeBps(token.clone()))
+        {
+            Some(bps) => bps,
+            None => env
+                .storage()
+                .instance()
+                .get(&DataKey::ProtocolFeeBps)
+                .unwrap_or(0),
+        }
+    }
+
+    /// #1257: Protocol fee bps for `escrow_id`, net of its creation-time reputation discount.
+    /// #1254: The base fee is the override for the escrow's `token`, if any.
+    fn effective_protocol_fee_bps(env: &Env, escrow_id: u32, token: &Address) -> u32 {
+        let fee_bps = Self::protocol_fee_bps_for_token(env, token);
+        let discount_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::FeeDiscountBps(escrow_id))
+            .unwrap_or(0);
+        fee_bps.saturating_sub(discount_bps)
+    }
+
+    /// #1257: Discount (bps) for `buyer` from the registry's combined score. Returns 0
+    /// (full fee) when no registry or tiers are configured, the registry call fails,
+    /// or the buyer has no combined score.
+    fn reputation_fee_discount_bps(env: &Env, buyer: &Address) -> u32 {
+        let tiers: Vec<RepFeeDiscountTier> = match env
+            .storage()
+            .instance()
+            .get(&DataKey3::RepFeeDiscountTiers)
+        {
+            Some(t) => t,
+            None => return 0,
+        };
+        if tiers.is_empty() {
+            return 0;
+        }
+        let registry: Address = match env.storage().instance().get(&DataKey3::ReputationRegistry) {
+            Some(r) => r,
+            None => return 0,
+        };
+        let client = ahjoor_common::reputation::ReputationRegistryClient::new(env, &registry);
+        let score = match client.try_get_reputation(buyer) {
+            Ok(Ok(rep)) => match rep.combined_score {
+                Some(score) => score,
+                None => return 0,
+            },
+            _ => return 0,
+        };
+        let mut discount_bps = 0u32;
+        for tier in tiers.iter() {
+            if score >= tier.min_score && tier.discount_bps > discount_bps {
+                discount_bps = tier.discount_bps;
+            }
+        }
+        discount_bps
     }
 
     fn active_fee_sponsorship(env: &Env, escrow_id: u32) -> Option<FeeSponsorship> {
@@ -4776,11 +4980,7 @@ impl AhjoorEscrowContract {
     /// from the sponsorship so the seller receives the full amount.
     fn settle_fee_sponsorship_on_release(env: &Env, escrow_id: u32, token: &Address) {
         if let Some(sponsorship) = Self::active_fee_sponsorship(env, escrow_id) {
-            let fee_bps: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::ProtocolFeeBps)
-                .unwrap_or(0);
+            let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id, token);
             let fee_due = (sponsorship.escrow_amount * fee_bps as i128) / 10_000;
             Self::consume_fee_sponsorship(env, escrow_id, token, fee_due);
         }
@@ -5331,6 +5531,32 @@ impl AhjoorEscrowContract {
             .expect("Escrow not found")
     }
 
+    /// Aggregate read of an escrow and its optional sub-records in one call.
+    /// Absent features are returned as `None` (or an empty history) instead of
+    /// panicking. Values match the individual getters they mirror.
+    pub fn get_escrow_details(env: Env, escrow_id: u32) -> EscrowDetails {
+        let escrow = Self::get_escrow(env.clone(), escrow_id);
+        let status_history = Self::get_escrow_status_history(env.clone(), escrow_id);
+        let dispute = env.storage().persistent().get(&DataKey::Dispute(escrow_id));
+        let milestones = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<Milestone>>(&DataKey::EscrowMilestones(escrow_id));
+        let inspector_report = Self::get_inspector_report(env.clone(), escrow_id);
+        let release_schedule = Some(Self::get_release_schedule(env.clone(), escrow_id))
+            .filter(|schedule| !schedule.is_empty());
+        let settlement_offer = Self::get_settlement_offer(env.clone(), escrow_id);
+        EscrowDetails {
+            escrow,
+            status_history,
+            dispute,
+            milestones,
+            inspector_report,
+            release_schedule,
+            settlement_offer,
+        }
+    }
+
     /// #719: Get a multi-buyer escrow's participant list, per-buyer
     /// contribution shares, and the buyers who have already approved
     /// release. Returns empty collections for an escrow that was not
@@ -5738,7 +5964,7 @@ impl AhjoorEscrowContract {
         escrow_mut.status = EscrowStatus::Disputed;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Disputed);
+        Self::update_dispute_count(&env, &escrow_mut.buyer, old_status, EscrowStatus::Disputed);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::Disputed);
 
@@ -5966,7 +6192,7 @@ impl AhjoorEscrowContract {
         let old_status = escrow_mut.status;
         escrow_mut.status = EscrowStatus::Disputed;
 
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Disputed);
+        Self::update_dispute_count(&env, &escrow_mut.buyer, old_status, EscrowStatus::Disputed);
         Self::record_status_history(&env, escrow_id, EscrowStatus::Disputed);
 
         Self::save_escrow(&env, escrow_id, &escrow_mut);
@@ -9181,14 +9407,46 @@ impl AhjoorEscrowContract {
 
     /// #578: Update the active dispute count when an escrow status changes.
     /// Call this whenever escrow.status is updated.
-    fn update_dispute_count(env: &Env, old_status: EscrowStatus, new_status: EscrowStatus) {
+    /// #1255: also maintains the per-buyer open dispute count for `buyer`.
+    fn update_dispute_count(env: &Env, buyer: &Address, old_status: EscrowStatus, new_status: EscrowStatus) {
         let was_disputed = Self::is_dispute_status(old_status);
         let is_disputed = Self::is_dispute_status(new_status);
-        
+
         if !was_disputed && is_disputed {
             Self::increment_dispute_count(env);
+            Self::adjust_buyer_open_dispute_count(env, buyer, true);
         } else if was_disputed && !is_disputed {
             Self::decrement_dispute_count(env);
+            Self::adjust_buyer_open_dispute_count(env, buyer, false);
+        }
+    }
+
+    /// #1255: Number of open (dispute-state) escrows currently held by `buyer`.
+    fn buyer_open_dispute_count(env: &Env, buyer: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::BuyerOpenDisputeCount(buyer.clone()))
+            .unwrap_or(0)
+    }
+
+    /// #1255: Increment or decrement a buyer's open dispute count (saturating at zero).
+    fn adjust_buyer_open_dispute_count(env: &Env, buyer: &Address, increment: bool) {
+        let key = DataKey3::BuyerOpenDisputeCount(buyer.clone());
+        let current = Self::buyer_open_dispute_count(env, buyer);
+        let updated = if increment {
+            current + 1
+        } else {
+            current.saturating_sub(1)
+        };
+        if updated == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &updated);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
         }
     }
 
@@ -9824,6 +10082,40 @@ impl AhjoorEscrowContract {
             .unwrap_or(5_000)
     }
 
+    /// #1255: Admin sets the maximum number of open disputes a single buyer may hold.
+    /// 0 disables the cap (unlimited).
+    pub fn set_max_open_disputes_per_buyer(env: Env, admin: Address, max_open_disputes: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyAdminCanSetMaxOpenDisputesPerBuyer);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxOpenDisputesPerBuyer, &max_open_disputes);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1255: Returns the max open disputes per buyer (0 = unlimited, default).
+    pub fn get_max_open_disputes_per_buyer(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxOpenDisputesPerBuyer)
+            .unwrap_or(0)
+    }
+
+    /// #1255: Returns the number of open (dispute-state) escrows held by a buyer.
+    pub fn get_buyer_open_dispute_count(env: Env, buyer: Address) -> u32 {
+        Self::buyer_open_dispute_count(&env, &buyer)
+    }
+
 
     // ─── #219: Multi-Party Split Release ─────────────────────────────────────
 
@@ -10207,7 +10499,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Active;
 
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Active);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Active);
 
         Self::record_status_history(&env, escrow_id, EscrowStatus::Active);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10374,7 +10666,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Active;
 
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Active);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Active);
 
         Self::record_status_history(&env, escrow_id, EscrowStatus::Active);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10426,7 +10718,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::AwaitingBuyerVetoDecision;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::AwaitingBuyerVetoDecision);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::AwaitingBuyerVetoDecision);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::AwaitingBuyerVetoDecision);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -10457,7 +10749,7 @@ impl AhjoorEscrowContract {
         escrow.status = EscrowStatus::Refunded;
         
         // #578: Update active dispute count
-        Self::update_dispute_count(&env, old_status, EscrowStatus::Refunded);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, EscrowStatus::Refunded);
         
         Self::record_status_history(&env, escrow_id, EscrowStatus::Refunded);
         Self::save_escrow(&env, escrow_id, &escrow);
@@ -11494,3 +11786,15 @@ mod test_multi_asset_escrow;
 
 #[cfg(test)]
 mod test_revision_requests;
+
+#[cfg(test)]
+mod test_escrow_details;
+
+#[cfg(test)]
+mod test_reputation_fee_discount;
+
+#[cfg(test)]
+mod test_buyer_dispute_cap;
+
+#[cfg(test)]
+mod test_token_protocol_fee;
