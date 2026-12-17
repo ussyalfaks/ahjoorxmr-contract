@@ -1129,6 +1129,8 @@ pub enum DataKey {
     FeeBps,
     /// Address that receives protocol fees
     FeeRecipient,
+    /// Optional ahjoor-treasury address; when set, protocol fees route here instead
+    Treasury,
     /// Volume-based fee tiers sorted by min_volume ascending.
     FeeTiers,
     /// Token whitelist contract address
@@ -2597,11 +2599,7 @@ impl AhjoorPaymentsContract {
         }
 
         if fee_collected > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<_, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::fee_destination(&env) {
                 token_client.transfer(
                     &env.current_contract_address(),
                     &fee_recipient,
@@ -3753,6 +3751,34 @@ impl AhjoorPaymentsContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin sets (or clears with `None`) the ahjoor-treasury address that
+    /// receives protocol fees. When unset, fees go to `fee_recipient`.
+    pub fn update_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic!("Only admin can update treasury");
+        }
+
+        match treasury {
+            Some(addr) => env.storage().instance().set(&DataKey::Treasury, &addr),
+            None => env.storage().instance().remove(&DataKey::Treasury),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Get the configured treasury address, if any.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Treasury)
     }
 
     /// Admin updates the fee recipient address.
@@ -8719,11 +8745,8 @@ impl AhjoorPaymentsContract {
         let fee_amount = Self::compute_fee(env, &final_token, final_amount, applied_fee_bps);
         let net_amount = final_amount - fee_amount;
 
-        let fee_recipient: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::FeeRecipient)
-            .expect("Fee recipient not configured");
+        let fee_recipient: Address =
+            Self::fee_destination(env).expect("Fee recipient not configured");
 
         let token_client = token::Client::new(env, &final_token);
 
@@ -9079,11 +9102,8 @@ impl AhjoorPaymentsContract {
         }
 
         if total_fee > 0 {
-            let fee_recipient: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeRecipient)
-                .expect("Fee recipient not configured");
+            let fee_recipient: Address =
+                Self::fee_destination(env).expect("Fee recipient not configured");
             token_client.transfer(&env.current_contract_address(), &fee_recipient, &total_fee);
             events::emit_fee_collected(
                 env,
@@ -9174,6 +9194,15 @@ impl AhjoorPaymentsContract {
                 panic!("split_recipients must sum to 10000 bps");
             }
         }
+    }
+
+    /// Destination for protocol fees: the treasury if configured, otherwise
+    /// the fee recipient.
+    fn fee_destination(env: &Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Treasury)
+            .or_else(|| env.storage().instance().get(&DataKey::FeeRecipient))
     }
 
     fn validate_fee_tiers(tiers: &Vec<FeeTier>) {
