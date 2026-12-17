@@ -87,6 +87,8 @@ const DEFAULT_MAX_BATCH_SIZE: u32 = 20;
 const MAX_INVOICE_LINE_ITEMS: u32 = 20;
 const MAX_SETTLEMENT_BATCH_SIZE: u32 = 50;
 const DEFAULT_DISPUTE_TIMEOUT: u64 = 7 * 24 * 60 * 60; // 7 days in seconds
+/// Default cap on concurrently open (Disputed) disputes per customer; admin-configurable.
+const DEFAULT_MAX_OPEN_DISPUTES_PER_CUSTOMER: u32 = 5;
 /// Default rate limit: effectively disabled until admin configures stricter values.
 const DEFAULT_RATE_LIMIT_MAX_PAYMENTS: u32 = u32::MAX;
 const DEFAULT_RATE_LIMIT_WINDOW_SIZE_LEDGERS: u32 = 1;
@@ -122,6 +124,8 @@ const DEFAULT_KEY_OVERLAP_WINDOW_SECONDS: u64 = 30 * 24 * 3600;
 const DEFAULT_EVIDENCE_WINDOW_LEDGERS: u32 = 120_960;
 /// #981: default payout address change delay (~24h at 5s ledgers).
 const DEFAULT_PAYOUT_CHANGE_DELAY_LEDGERS: u32 = 17_280;
+/// #1265: default notice period before a subscription plan price change applies: 7 days.
+const DEFAULT_PRICE_CHANGE_NOTICE_SECONDS: u64 = 7 * 24 * 3600;
 /// Maximum evidence submissions per party (#308)
 const MAX_EVIDENCE_SUBMISSIONS: u32 = 5;
 /// Default cooling-off period: 0 ledgers (disabled by default) (#309)
@@ -364,6 +368,8 @@ pub enum ExtError2 {
     DeductionsExceedDeposit = 122,
     /// #1167: caller is not the contract admin.
     NotAdmin = 123,
+    /// Customer already has the maximum number of open disputes (#1271).
+    DisputeCapExceeded = 124,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -1346,6 +1352,10 @@ pub enum DataKey3 {
     PayoutChangeDelayLedgers,
     /// #1051: Persistent: merchant's rolling reserve config
     RollingReserveConfig(Address),
+    /// #1271: Instance: admin-configured cap on open disputes per customer
+    MaxOpenDisputesPerCustomer,
+    /// #1271: Persistent: number of open (Disputed) disputes per customer
+    OpenDisputeCount(Address),
     /// #1051: Persistent: merchant's held reserve buckets (Vec<ReserveBucket>)
     RollingReserveBuckets(Address),
     /// #1051: Persistent: refunds drawn from the merchant's reserve (Vec<ReserveDrawdown>)
@@ -1417,6 +1427,37 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// Persistent: prepaid periods held for a subscription (subscription_id → SubscriptionPrepayment)
+    SubscriptionPrepay(u32),
+    /// Persistent: merchant-configured prepay discount in bps (merchant → u32)
+    PrepayDiscountBps(Address),
+    /// #1265: Persistent: scheduled plan price change awaiting its notice period (plan_id → PlanPriceChange)
+    PendingPlanPriceChange(u32),
+    /// #1265: Persistent: most recently applied plan price change (plan_id → PlanPriceChange)
+    AppliedPlanPriceChange(u32),
+    /// #1265: Instance: notice period in seconds before a plan price change takes effect
+    PriceChangeNoticeSeconds,
+}
+
+/// #1265: a subscription plan price change. Used both as the pending (scheduled)
+/// record and as the applied record once `effective_at` has passed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPriceChange {
+    /// Plan amount that takes effect at `effective_at`
+    pub amount: i128,
+    /// Ledger timestamp from which the new amount is charged
+    pub effective_at: u64,
+}
+
+/// Prepaid balance held by the contract for a subscription (prepay feature).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionPrepayment {
+    /// Number of prepaid periods not yet charged
+    pub periods_remaining: u32,
+    /// Token amount still held by the contract for those periods
+    pub balance: i128,
 }
 
 mod price_quotes;
@@ -2652,6 +2693,13 @@ impl AhjoorPaymentsContract {
             panic!("Only pending or authorized payments can be disputed");
         }
 
+        // #1271: cap concurrent open disputes per customer so one customer cannot lock many merchant payments.
+        let open_disputes = Self::get_open_dispute_count(env.clone(), customer.clone());
+        if open_disputes >= Self::get_max_open_disputes_per_customer(env.clone()) {
+            panic_with_error!(&env, ExtError2::DisputeCapExceeded);
+        }
+        Self::set_open_dispute_count(&env, &customer, open_disputes + 1);
+
         let old_status = payment.status;
         payment.status = PaymentStatus::Disputed;
 
@@ -2723,6 +2771,7 @@ impl AhjoorPaymentsContract {
 
         let client = token::Client::new(&env, &payment.token);
         let old_status = payment.status;
+        Self::release_open_dispute(&env, &payment.customer);
 
         let is_split_payment = env
             .storage()
@@ -3625,6 +3674,27 @@ impl AhjoorPaymentsContract {
         env.storage()
             .instance()
             .set(&DataKey::DisputeTimeout, &timeout);
+    }
+
+    /// Admin sets the maximum number of open (Disputed) disputes a single customer may hold (#1271).
+    pub fn set_max_open_disputes_per_customer(env: Env, admin: Address, max: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic!("Only admin can set max open disputes");
+        }
+        if max == 0 {
+            panic!("Max open disputes must be positive");
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxOpenDisputesPerCustomer, &max);
     }
 
     /// Admin updates the protocol fee. Maximum allowed is 500 bps (5%).
@@ -5134,6 +5204,22 @@ impl AhjoorPaymentsContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT)
     }
 
+    /// Current cap on open disputes per customer (#1271).
+    pub fn get_max_open_disputes_per_customer(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxOpenDisputesPerCustomer)
+            .unwrap_or(DEFAULT_MAX_OPEN_DISPUTES_PER_CUSTOMER)
+    }
+
+    /// Number of disputes the customer currently has open (#1271).
+    pub fn get_open_dispute_count(env: Env, customer: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::OpenDisputeCount(customer))
+            .unwrap_or(0)
+    }
+
     pub fn get_rate_limit_config(env: Env) -> RateLimitConfig {
         Self::get_rate_limit_config_internal(&env)
     }
@@ -5403,8 +5489,11 @@ impl AhjoorPaymentsContract {
         // #980: reverse the refund proportionally across split payees.
         Self::allocate_split_refund(&env, payment_id, refund_amount);
 
-        // If fully refunded, mark as Refunded
+        // If fully refunded, mark as Refunded (ending any open dispute, #1271)
         if payment.refunded_amount >= payment.amount {
+            if payment.status == PaymentStatus::Disputed {
+                Self::release_open_dispute(&env, &payment.customer);
+            }
             payment.status = PaymentStatus::Refunded;
         }
 
@@ -6860,23 +6949,44 @@ impl AhjoorPaymentsContract {
         }
         let trial_just_ended = sub.charges_count == 0 && sub.trial_ends_at > 0;
 
+        // #1265: a plan price change that became effective after this subscriber's last
+        // charge is adopted on this charge.
+        if let Some(plan_id) = sub.plan_id {
+            Self::sync_plan_price_change(&env, plan_id);
+            let applied: Option<PlanPriceChange> = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::AppliedPlanPriceChange(plan_id));
+            if let Some(applied) = applied {
+                if sub.last_charged_at < applied.effective_at {
+                    sub.amount = applied.amount;
+                }
+            }
+        }
+
         let client = token::Client::new(&env, &sub.token);
         let mut charge_amount = sub.amount;
-        if sub.pending_prorated_credit > 0 {
-            // Apply one-time credit on the first charge after plan change.
-            if sub.pending_prorated_credit >= charge_amount {
-                charge_amount = 0;
-            } else {
-                charge_amount -= sub.pending_prorated_credit;
+        if let Some(released) = Self::release_prepaid_period(&env, subscription_id) {
+            // Prepaid period: draw from the contract-held balance before the customer.
+            charge_amount = released;
+            client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
+        } else {
+            if sub.pending_prorated_credit > 0 {
+                // Apply one-time credit on the first charge after plan change.
+                if sub.pending_prorated_credit >= charge_amount {
+                    charge_amount = 0;
+                } else {
+                    charge_amount -= sub.pending_prorated_credit;
+                }
+                sub.pending_prorated_credit = 0;
             }
-            sub.pending_prorated_credit = 0;
+            client.transfer(
+                &sub.subscriber,
+                &env.current_contract_address(),
+                &charge_amount,
+            );
+            client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
         }
-        client.transfer(
-            &sub.subscriber,
-            &env.current_contract_address(),
-            &charge_amount,
-        );
-        client.transfer(&env.current_contract_address(), &sub.merchant, &charge_amount);
 
         sub.last_charged_at = now;
         sub.charges_count += 1;
@@ -6938,7 +7048,171 @@ impl AhjoorPaymentsContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
+        // Refund any unused prepaid balance held for this subscription (#1266).
+        let prepay_key = DataKey4::SubscriptionPrepay(subscription_id);
+        if let Some(prepay) = env
+            .storage()
+            .persistent()
+            .get::<DataKey4, SubscriptionPrepayment>(&prepay_key)
+        {
+            env.storage().persistent().remove(&prepay_key);
+            if prepay.balance > 0 {
+                token::Client::new(&env, &sub.token).transfer(
+                    &env.current_contract_address(),
+                    &sub.subscriber,
+                    &prepay.balance,
+                );
+                events::emit_subscription_prepay_refunded(
+                    &env,
+                    subscription_id,
+                    sub.subscriber.clone(),
+                    prepay.balance,
+                );
+            }
+        }
+
         events::emit_subscription_cancelled(&env, subscription_id, caller);
+    }
+
+    /// Merchant sets the discount (bps off the full price) applied to subscription
+    /// prepayments (#1266). `bps = 0` removes the discount.
+    pub fn set_prepay_discount_bps(env: Env, merchant: Address, bps: u32) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+        if bps > 10_000 {
+            panic!("Discount bps must be at most 10000");
+        }
+        let key = DataKey4::PrepayDiscountBps(merchant);
+        if bps == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &bps);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+    }
+
+    /// Returns the merchant's prepay discount in bps (0 when unset).
+    pub fn get_prepay_discount_bps(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::PrepayDiscountBps(merchant))
+            .unwrap_or(0)
+    }
+
+    /// Subscriber prepays `periods` future charges of a subscription (#1266).
+    ///
+    /// The discounted total (`amount * periods * (10000 - discount_bps) / 10000`)
+    /// is pulled from the subscriber into the contract now. Each later
+    /// `charge_subscription` releases its share of that balance to the merchant
+    /// instead of pulling from the subscriber. Returns the amount paid.
+    pub fn prepay_subscription(
+        env: Env,
+        subscriber: Address,
+        subscription_id: u32,
+        periods: u32,
+    ) -> i128 {
+        Self::require_not_paused(&env);
+        subscriber.require_auth();
+        if periods == 0 {
+            panic!("Periods must be positive");
+        }
+
+        let sub: Subscription = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Subscription(subscription_id))
+            .expect("Subscription not found");
+        if sub.subscriber != subscriber {
+            panic!("Only the subscriber can prepay");
+        }
+        if !sub.active {
+            panic!("Subscription is cancelled");
+        }
+
+        let key = DataKey4::SubscriptionPrepay(subscription_id);
+        let mut prepay: SubscriptionPrepayment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(SubscriptionPrepayment {
+                periods_remaining: 0,
+                balance: 0,
+            });
+
+        let new_remaining = prepay
+            .periods_remaining
+            .checked_add(periods)
+            .expect("Prepaid periods overflow");
+        if sub.max_charges > 0
+            && u64::from(new_remaining) + u64::from(sub.charges_count) > u64::from(sub.max_charges)
+        {
+            panic!("Prepaid periods exceed max charges");
+        }
+
+        let discount_bps = Self::get_prepay_discount_bps(env.clone(), sub.merchant.clone());
+        let cost = sub
+            .amount
+            .checked_mul(i128::from(periods))
+            .and_then(|gross| gross.checked_mul(i128::from(10_000 - discount_bps)))
+            .expect("Prepay amount overflow")
+            / 10_000;
+
+        token::Client::new(&env, &sub.token).transfer(
+            &subscriber,
+            &env.current_contract_address(),
+            &cost,
+        );
+
+        prepay.periods_remaining = new_remaining;
+        prepay.balance += cost;
+        env.storage().persistent().set(&key, &prepay);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        events::emit_subscription_prepaid(&env, subscription_id, subscriber, periods, cost);
+        cost
+    }
+
+    /// Consumes one prepaid period and returns the amount released to the merchant
+    /// from the held balance, or `None` when no prepaid periods remain (#1266).
+    /// The final prepaid period releases whatever balance is left, so rounding
+    /// dust never gets stranded.
+    fn release_prepaid_period(env: &Env, subscription_id: u32) -> Option<i128> {
+        let key = DataKey4::SubscriptionPrepay(subscription_id);
+        let mut prepay: SubscriptionPrepayment = env.storage().persistent().get(&key)?;
+        if prepay.periods_remaining == 0 {
+            return None;
+        }
+
+        let release = if prepay.periods_remaining == 1 {
+            prepay.balance
+        } else {
+            prepay.balance / i128::from(prepay.periods_remaining)
+        };
+        prepay.periods_remaining -= 1;
+        prepay.balance -= release;
+
+        if prepay.periods_remaining == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &prepay);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+        Some(release)
     }
 
     /// Read a subscription.
@@ -7225,6 +7499,67 @@ impl AhjoorPaymentsContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    /// #1265: Admin sets the notice period (seconds) a plan price change must wait before applying.
+    pub fn set_price_change_notice_seconds(env: Env, admin: Address, seconds: u64) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey4::PriceChangeNoticeSeconds, &seconds);
+    }
+
+    /// #1265: Notice period (seconds) before a plan price change applies.
+    pub fn get_price_change_notice_seconds(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey4::PriceChangeNoticeSeconds)
+            .unwrap_or(DEFAULT_PRICE_CHANGE_NOTICE_SECONDS)
+    }
+
+    /// #1265: Plan merchant schedules a new price for a plan. Existing subscribers on the
+    /// plan move to it on their first charge after the notice period; until then they
+    /// may cancel without penalty.
+    pub fn schedule_plan_price_change(env: Env, merchant: Address, plan_id: u32, new_amount: i128) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if new_amount <= 0 {
+            panic!("Plan amount must be positive");
+        }
+        let plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::SubscriptionPlan(plan_id))
+            .expect("Subscription plan not found");
+        if plan.merchant != merchant {
+            panic!("Plan merchant mismatch");
+        }
+
+        let effective_at =
+            env.ledger().timestamp() + Self::get_price_change_notice_seconds(env.clone());
+        let key = DataKey4::PendingPlanPriceChange(plan_id);
+        env.storage().persistent().set(
+            &key,
+            &PlanPriceChange {
+                amount: new_amount,
+                effective_at,
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_plan_price_change_scheduled(
+            &env,
+            plan_id,
+            merchant,
+            plan.amount,
+            new_amount,
+            effective_at,
+        );
+    }
+
     /// Read a subscription billing plan by ID.
     pub fn get_subscription_plan(env: Env, plan_id: u32) -> SubscriptionPlan {
         let plan: SubscriptionPlan = env
@@ -7258,6 +7593,7 @@ impl AhjoorPaymentsContract {
             panic_with_error!(&env, Error::SubscriptionPaused);
         }
 
+        Self::sync_plan_price_change(&env, new_plan_id);
         let new_plan: SubscriptionPlan = env
             .storage()
             .persistent()
@@ -7404,6 +7740,9 @@ impl AhjoorPaymentsContract {
             }
 
             let old_status = payment.status;
+            if old_status == PaymentStatus::Disputed {
+                Self::release_open_dispute(&env, &payment.customer);
+            }
             payment.status = PaymentStatus::Expired;
             env.storage().persistent().set(&DataKey::Payment(payment_id), &payment);
             env.storage().persistent().extend_ttl(
@@ -7606,6 +7945,20 @@ impl AhjoorPaymentsContract {
     }
 
     // --- Internal Helpers ---
+
+    fn set_open_dispute_count(env: &Env, customer: &Address, count: u32) {
+        let key = DataKey3::OpenDisputeCount(customer.clone());
+        env.storage().persistent().set(&key, &count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    /// Frees one open-dispute slot for the customer once a dispute is no longer open (#1271).
+    fn release_open_dispute(env: &Env, customer: &Address) {
+        let count = Self::get_open_dispute_count(env.clone(), customer.clone());
+        Self::set_open_dispute_count(env, customer, count.saturating_sub(1));
+    }
 
     fn require_not_paused(env: &Env) {
         if env
@@ -7861,6 +8214,42 @@ impl AhjoorPaymentsContract {
 
     fn seconds_to_ledgers(seconds: u64) -> u64 {
         (seconds + LEDGER_CLOSE_TIME_SECONDS - 1) / LEDGER_CLOSE_TIME_SECONDS
+    }
+
+    /// #1265: Moves a scheduled plan price change into effect once its notice period has
+    /// elapsed: updates the plan amount and records the applied change.
+    fn sync_plan_price_change(env: &Env, plan_id: u32) {
+        let pending_key = DataKey4::PendingPlanPriceChange(plan_id);
+        let pending: Option<PlanPriceChange> = env.storage().persistent().get(&pending_key);
+        let Some(pending) = pending else {
+            return;
+        };
+        if env.ledger().timestamp() < pending.effective_at {
+            return;
+        }
+
+        let plan_key = DataKey3::SubscriptionPlan(plan_id);
+        let mut plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&plan_key)
+            .expect("Subscription plan not found");
+        plan.amount = pending.amount;
+        env.storage().persistent().set(&plan_key, &plan);
+        env.storage().persistent().extend_ttl(
+            &plan_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let applied_key = DataKey4::AppliedPlanPriceChange(plan_id);
+        env.storage().persistent().set(&applied_key, &pending);
+        env.storage().persistent().extend_ttl(
+            &applied_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        env.storage().persistent().remove(&pending_key);
     }
 
     /// #982: Validates token is globally allowed and accepted by the merchant.
@@ -12871,6 +13260,7 @@ impl AhjoorPaymentsContract {
         }
 
         let old_status = payment.status;
+        Self::release_open_dispute(&env, &payment.customer);
         let token_client = token::Client::new(&env, &payment.token);
 
         if merchant_wins {
@@ -13646,6 +14036,9 @@ impl AhjoorPaymentsContract {
 mod test_disputes_by_merchant;
 
 #[cfg(test)]
+mod test_dispute_cap;
+
+#[cfg(test)]
 mod test_settlement_batches;
 
 #[cfg(test)]
@@ -13753,3 +14146,6 @@ mod test_split_bill;
 mod test_subscription_seats;
 #[cfg(test)]
 mod test_payment_request_tip_split;
+mod test_subscription_prepay;
+#[cfg(test)]
+mod test_plan_price_change;

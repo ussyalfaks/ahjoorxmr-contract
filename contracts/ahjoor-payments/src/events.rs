@@ -278,6 +278,25 @@ pub struct SubscriptionTrialEnded {
     pub subscription_id: u32,
 }
 
+/// Event: Customer prepaid multiple subscription periods (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepaid {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub periods: u32,
+    pub amount_paid: i128,
+}
+
+/// Event: Unused prepaid balance refunded on subscription cancellation (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepayRefunded {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub amount: i128,
+}
+
 /// Event: Subscription plan changed with prorated credit applied to next charge
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -286,6 +305,17 @@ pub struct SubscriptionPlanChanged {
     pub old_plan: u32,
     pub new_plan: u32,
     pub prorated_credit: i128,
+}
+
+/// Event: Merchant scheduled a subscription plan price change, effective after the notice period (#1265)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PlanPriceChangeScheduled {
+    pub plan_id: u32,
+    pub merchant: Address,
+    pub old_amount: i128,
+    pub new_amount: i128,
+    pub effective_at: u64,
 }
 
 /// Event: Merchant settlement batch processed.
@@ -669,6 +699,36 @@ pub fn emit_subscription_trial_ended(e: &Env, subscription_id: u32) {
     SubscriptionTrialEnded { subscription_id }.publish(e);
 }
 
+pub fn emit_subscription_prepaid(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    periods: u32,
+    amount_paid: i128,
+) {
+    SubscriptionPrepaid {
+        subscription_id,
+        subscriber,
+        periods,
+        amount_paid,
+    }
+    .publish(e);
+}
+
+pub fn emit_subscription_prepay_refunded(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    amount: i128,
+) {
+    SubscriptionPrepayRefunded {
+        subscription_id,
+        subscriber,
+        amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_subscription_plan_changed(
     e: &Env,
     subscription_id: u32,
@@ -681,6 +741,24 @@ pub fn emit_subscription_plan_changed(
         old_plan,
         new_plan,
         prorated_credit,
+    }
+    .publish(e);
+}
+
+pub fn emit_plan_price_change_scheduled(
+    e: &Env,
+    plan_id: u32,
+    merchant: Address,
+    old_amount: i128,
+    new_amount: i128,
+    effective_at: u64,
+) {
+    PlanPriceChangeScheduled {
+        plan_id,
+        merchant,
+        old_amount,
+        new_amount,
+        effective_at,
     }
     .publish(e);
 }
