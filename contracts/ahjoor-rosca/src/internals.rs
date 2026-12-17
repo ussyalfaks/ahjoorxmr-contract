@@ -1,4 +1,4 @@
-use crate::{errors::{Error, ExtError, ExtError2}, events, audit_trail, bans, charter, cycle_limit, hardship, holdback, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
+use crate::{errors::{Error, ExtError, ExtError2}, events, audit_trail, bans, charter, contribution_amount, cycle_limit, hardship, holdback, payout_escrow, payout_split, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
 use soroban_sdk::{panic_with_error, token, Address, Bytes, BytesN, Env, Map, Vec};
 
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 100_000;
@@ -12,9 +12,17 @@ pub(crate) fn check_not_paused(env: &Env) {
         .get(&DataKey::Paused)
         .or(env.storage().instance().get(&DataKey::IsPaused))
         .unwrap_or(false);
-    if is_paused {
+    if is_paused || is_globally_paused(env) {
         panic_with_error!(env, Error::ContractPaused);
     }
+}
+
+/// `true` while the configured `ahjoor-pause-registry` reports a global pause.
+pub(crate) fn is_globally_paused(env: &Env) -> bool {
+    ahjoor_common::pause_registry::is_globally_paused(
+        env,
+        env.storage().instance().get(&crate::types::DataKey6::PauseRegistry),
+    )
 }
 
 /// Panics if the group is currently frozen by the contract-level admin.
@@ -319,15 +327,25 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
                 vesting::vest_payout(env, &payout_recipient, payout_amount, current_round);
                 record_member_payout(env, &payout_recipient, current_round, &token_addr, payout_amount);
             } else if payout_amount > 0 {
-                // Honour payout splits, or route the whole payout to the
-                // nominated beneficiary (or the recipient themselves).
-                payout_split::deliver(
+                // A one-shot escrow target takes precedence; otherwise honour
+                // payout splits, or route the whole payout to the nominated
+                // beneficiary (or the recipient themselves).
+                let escrow_routed = payout_escrow::try_route(
                     env,
                     current_round,
                     &payout_recipient,
                     &token_addr,
                     payout_amount,
                 );
+                if !escrow_routed {
+                    payout_split::deliver(
+                        env,
+                        current_round,
+                        &payout_recipient,
+                        &token_addr,
+                        payout_amount,
+                    );
+                }
                 record_member_payout(env, &payout_recipient, current_round, &token_addr, payout_amount);
             }
 

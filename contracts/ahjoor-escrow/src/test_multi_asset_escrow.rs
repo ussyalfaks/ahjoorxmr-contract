@@ -45,7 +45,6 @@ fn setup<'a>() -> Setup<'a> {
     client.initialize(&admin);
 
     Setup {
-        env,
         client,
         token_a_client: TokenClient::new(&env, &token_a),
         token_a_admin: TokenAdminClient::new(&env, &token_a),
@@ -53,6 +52,7 @@ fn setup<'a>() -> Setup<'a> {
         token_b_client: TokenClient::new(&env, &token_b),
         token_b_admin: TokenAdminClient::new(&env, &token_b),
         token_b,
+        env,
     }
 }
 

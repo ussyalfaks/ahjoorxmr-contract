@@ -57,10 +57,26 @@ fn make_and_settle(s: &TaxSetup, customer: &Address, merchant: &Address, amount:
         &None,
     );
 
-    // Fund the contract (simulates customer paying into escrow)
-    s.token_client.transfer(customer, &s.client.address, &amount);
-
+    // `create_payment` has already pulled `amount` from the customer into escrow.
     s.client.complete_payment(&payment_id);
+    payment_id
+}
+
+/// Create a funded payment and leave it unsettled (Pending), then dispute it
+/// so `partial_refund` is callable. Tax is only withheld at settlement, so
+/// these payments never carry `tax_collected`.
+fn make_and_dispute(s: &TaxSetup, customer: &Address, merchant: &Address, amount: i128) -> u32 {
+    s.token_admin.mint(customer, &amount);
+    let payment_id = s.client.create_payment(
+        customer,
+        merchant,
+        &amount,
+        &s.token_addr,
+        &None,
+        &None,
+        &None,
+    );
+    s.client.dispute_payment(customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "dispute"));
     payment_id
 }
 
@@ -229,51 +245,43 @@ fn test_tax_removed_before_settlement_withholds_nothing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_partial_refund_reverses_tax_proportionally() {
+fn test_partial_refund_unsettled_payment_returns_no_tax() {
     let s = tax_setup();
     let merchant = Address::generate(&s.env);
     let customer = Address::generate(&s.env);
     let tax_addr = Address::generate(&s.env);
 
-    // 10% tax on 10_000 → 1_000 tax withheld, payment.amount = 9_000
+    // Tax is configured, but it is only withheld at settlement. A disputed,
+    // unsettled payment has collected no tax, so none is reversed.
     s.client.set_merchant_tax(&merchant, &1_000u32, &tax_addr);
-    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
-
-    // Dispute the payment so partial_refund is callable
-    s.client.dispute_payment(&customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "wrong item"));
+    let payment_id = make_and_dispute(&s, &customer, &merchant, 10_000);
 
     let customer_before = s.token_client.balance(&customer);
-
-    // Refund half of the payment amount (4_500 out of 9_000)
-    // Expected tax refund = 1_000 * 4_500 / 9_000 = 500
     s.client.partial_refund(&payment_id, &4_500i128);
-
     let customer_after = s.token_client.balance(&customer);
-    // Customer should receive 4_500 (principal) + 500 (tax) = 5_000
-    assert_eq!(customer_after - customer_before, 5_000);
+
+    assert_eq!(customer_after - customer_before, 4_500);
+    assert_eq!(s.token_client.balance(&tax_addr), 0);
+    assert_eq!(s.client.get_payment(&payment_id).tax_collected, 0);
 }
 
 #[test]
-fn test_full_partial_refund_reverses_all_tax() {
+fn test_full_partial_refund_unsettled_payment_returns_principal() {
     let s = tax_setup();
     let merchant = Address::generate(&s.env);
     let customer = Address::generate(&s.env);
     let tax_addr = Address::generate(&s.env);
 
-    // 10% tax on 10_000 → 1_000 tax, payment.amount = 9_000
     s.client.set_merchant_tax(&merchant, &1_000u32, &tax_addr);
-    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
-
-    s.client.dispute_payment(&customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "fraud"));
+    let payment_id = make_and_dispute(&s, &customer, &merchant, 10_000);
 
     let customer_before = s.token_client.balance(&customer);
-
-    // Full refund of the net amount
-    s.client.partial_refund(&payment_id, &9_000i128);
-
+    s.client.partial_refund(&payment_id, &10_000i128);
     let customer_after = s.token_client.balance(&customer);
-    // 9_000 principal + 1_000 tax = 10_000 total back
+
+    // Nothing was withheld, so the full principal comes back.
     assert_eq!(customer_after - customer_before, 10_000);
+    assert_eq!(s.token_client.balance(&tax_addr), 0);
 
     let payment = s.client.get_payment(&payment_id);
     assert_eq!(payment.status, PaymentStatus::Refunded);
@@ -285,9 +293,7 @@ fn test_partial_refund_no_tax_config_no_tax_returned() {
     let merchant = Address::generate(&s.env);
     let customer = Address::generate(&s.env);
 
-    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
-
-    s.client.dispute_payment(&customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "wrong item"));
+    let payment_id = make_and_dispute(&s, &customer, &merchant, 10_000);
 
     let customer_before = s.token_client.balance(&customer);
     s.client.partial_refund(&payment_id, &5_000i128);
@@ -340,6 +346,11 @@ fn test_settled_full_refund_reverses_all_tax() {
     s.client.set_merchant_tax(&merchant, &1_000u32, &tax_addr);
     let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
 
+    // The merchant only received the net 9_000; the contract pays the tax
+    // refund from the merchant too, so they must top up the 1_000 tax
+    // (e.g. reclaimed from the tax authority) before refunding.
+    s.token_admin.mint(&merchant, &1_000);
+
     let customer_before = s.token_client.balance(&customer);
 
     // Refund full net amount (9_000); tax refund = 1_000
@@ -373,13 +384,13 @@ fn test_settled_refund_no_tax_config_no_extra_returned() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[should_panic(expected = "Only admin can settle merchant payments")]
 fn test_complete_payment_non_admin_panics() {
     let s = tax_setup();
     let merchant = Address::generate(&s.env);
     let customer = Address::generate(&s.env);
 
     s.token_admin.mint(&customer, &1_000);
+    // `create_payment` pulls the funds from the customer into escrow.
     let payment_id = s.client.create_payment(
         &customer,
         &merchant,
@@ -389,17 +400,10 @@ fn test_complete_payment_non_admin_panics() {
         &None,
         &None,
     );
-    s.token_client.transfer(&customer, &s.client.address, &1_000);
 
-    let impostor = Address::generate(&s.env);
-    // complete_payment requires admin; non-admin panics
-    AhjoorPaymentsContractClient::new(&s.env, &s.client.address)
-        .complete_payment(&payment_id);
-    // The panic is caused inside by admin.require_auth() failing when the
-    // env replays with impostor not matching admin — mock_all_auths means
-    // it won't reach the guard unless we bypass mocking, so we drive it
-    // via try_ instead to confirm the guard path exists.
-    let _ = impostor; // silence unused warning
+    // Without the admin's authorization, settlement must be rejected.
+    s.env.set_auths(&[]);
+    assert!(s.client.try_complete_payment(&payment_id).is_err());
 }
 
 #[test]
@@ -429,13 +433,10 @@ fn test_partial_refund_exceeds_remaining_panics() {
     let tax_addr = Address::generate(&s.env);
 
     s.client.set_merchant_tax(&merchant, &1_000u32, &tax_addr);
-    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
-    // payment.amount is now 9_000 (net after tax)
+    let payment_id = make_and_dispute(&s, &customer, &merchant, 10_000);
 
-    s.client.dispute_payment(&customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "fraud"));
-
-    // Attempting to refund more than the net amount must panic
-    let result = s.client.try_partial_refund(&payment_id, &9_001i128);
+    // Attempting to refund more than the payment amount must fail
+    let result = s.client.try_partial_refund(&payment_id, &10_001i128);
     assert!(result.is_err());
 }
 
@@ -472,8 +473,7 @@ fn test_partial_refund_zero_amount_panics() {
     let merchant = Address::generate(&s.env);
     let customer = Address::generate(&s.env);
 
-    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
-    s.client.dispute_payment(&customer, &payment_id, &soroban_sdk::String::from_str(&s.env, "fraud"));
+    let payment_id = make_and_dispute(&s, &customer, &merchant, 10_000);
 
     let result = s.client.try_partial_refund(&payment_id, &0i128);
     assert!(result.is_err());

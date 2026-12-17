@@ -152,6 +152,15 @@ pub enum ExtError {
     NotContribDelegate = 86,
     /// Split proposal not found (#331).
     SplitProposalNotFound = 87,
+    // ── Curator Role for Governance ───────────────────────────────────────────
+    /// The address is already a curator.
+    CuratorAlreadyExists = 119,
+    /// No curator record found for this address.
+    CuratorNotFound = 120,
+    /// Curator has too many open proposals.
+    CuratorMaxProposalsReached = 121,
+    /// Curator is not active.
+    CuratorInactive = 122,
     /// Member list for split is invalid (overlap or missing members) (#331).
     SplitMembersInvalid = 88,
     /// Split confirmation window has closed (#331).
@@ -349,6 +358,23 @@ pub enum ExtError3 {
     InvalidNoConfidenceNominee = 183,
     /// The outgoing admin may not vote on a NoConfidence proposal.
     AdminCannotVoteOnNoConfidence = 184,
+    // ── Payout Splits (#1123) ────────────────────────────────────────────────
+    /// Payout splits are invalid (empty, too many, duplicate/contract
+    /// recipient, zero bps, or total bps not equal to 10_000).
+    InvalidPayoutSplit = 185,
+    /// Payout splits and a single payout beneficiary cannot both be active.
+    PayoutSplitsBeneficiaryConflict = 186,
+    // ── Contribution Amount Governance (#1127) ───────────────────────────────
+    /// The proposed contribution amount must be positive.
+    InvalidContributionAmount = 189,
+    /// `amount * member_count` overflows i128.
+    ContributionAmountOverflow = 190,
+    /// A contribution amount change is already scheduled for the next cycle.
+    ContributionAmountChangePending = 191,
+    // ── Payout Escrow Routing (#1124) ────────────────────────────────────────
+    /// The escrow target is invalid (deadline not in the future or the
+    /// contract itself was used as seller/arbiter).
+    InvalidPayoutEscrowTarget = 187,
 }
 
 /// Extension error codes 183+ — overflow from ExtError3 (50-variant limit).
