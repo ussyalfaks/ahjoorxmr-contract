@@ -466,3 +466,140 @@ pub fn emit_curator_added(e: &Env, curator: Address, admin: Address) {
 pub fn emit_curator_removed(e: &Env, curator: Address, admin: Address) {
     CuratorRemoved { curator, admin }.publish(e);
 }
+
+// #1300 / #1302 / #1304 events. Only the contract build emits them, so they
+// are gated to keep client-only (`default-features = false`) builds clean.
+#[cfg(feature = "contract")]
+pub use listing_risk::*;
+
+#[cfg(feature = "contract")]
+mod listing_risk {
+    use soroban_sdk::{contractevent, Address, Env};
+
+    /// #1300: Max oracle price age configured for a token.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct MaxPriceAgeSet {
+        pub token: Address,
+        pub max_age_seconds: u64,
+    }
+
+    /// #1300: Max oracle price age removed for a token.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct MaxPriceAgeRemoved {
+        pub token: Address,
+    }
+
+    /// #1300: First detection of a stale (or missing) canonical-oracle price.
+    /// `price_timestamp` is 0 when no price could be read.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct TokenPriceStale {
+        pub token: Address,
+        pub price_timestamp: u64,
+        pub max_age_seconds: u64,
+        pub ledger_timestamp: u64,
+    }
+
+    /// #1300: A fresh price was seen again after staleness had been detected.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct TokenPriceFresh {
+        pub token: Address,
+        pub price_timestamp: u64,
+    }
+
+    pub fn emit_max_price_age_set(e: &Env, token: Address, max_age_seconds: u64) {
+        MaxPriceAgeSet { token, max_age_seconds }.publish(e);
+    }
+
+    pub fn emit_max_price_age_removed(e: &Env, token: Address) {
+        MaxPriceAgeRemoved { token }.publish(e);
+    }
+
+    pub fn emit_token_price_stale(
+        e: &Env,
+        token: Address,
+        price_timestamp: u64,
+        max_age_seconds: u64,
+        ledger_timestamp: u64,
+    ) {
+        TokenPriceStale { token, price_timestamp, max_age_seconds, ledger_timestamp }.publish(e);
+    }
+
+    pub fn emit_token_price_fresh(e: &Env, token: Address, price_timestamp: u64) {
+        TokenPriceFresh { token, price_timestamp }.publish(e);
+    }
+
+    /// #1302: Review period configured (or changed) for a token.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct ReviewPeriodSet {
+        pub token: Address,
+        pub review_period_ledgers: u32,
+        pub review_due_ledger: u32,
+    }
+
+    /// #1302: Review period removed for a token.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct ReviewPeriodCleared {
+        pub token: Address,
+    }
+
+    /// #1302: Token re-approved after review.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct TokenReapproved {
+        pub token: Address,
+        pub admin: Address,
+        pub review_due_ledger: u32,
+    }
+
+    pub fn emit_review_period_set(e: &Env, token: Address, review_period_ledgers: u32, review_due_ledger: u32) {
+        ReviewPeriodSet { token, review_period_ledgers, review_due_ledger }.publish(e);
+    }
+
+    pub fn emit_review_period_cleared(e: &Env, token: Address) {
+        ReviewPeriodCleared { token }.publish(e);
+    }
+
+    pub fn emit_token_reapproved(e: &Env, token: Address, admin: Address, review_due_ledger: u32) {
+        TokenReapproved { token, admin, review_due_ledger }.publish(e);
+    }
+
+    /// #1304: Issuer flags recorded for a SAC token at listing.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct SacAssetFlagsRecorded {
+        pub token: Address,
+        pub auth_required: bool,
+        pub auth_revocable: bool,
+        pub auth_immutable: bool,
+        pub clawback_enabled: bool,
+    }
+
+    /// #1304: Clawback opt-in requirement toggled.
+    #[contractevent]
+    #[derive(Clone, Debug)]
+    pub struct ClawbackOptInRequirementSet {
+        pub admin: Address,
+        pub required: bool,
+    }
+
+    pub fn emit_sac_asset_flags_recorded(e: &Env, token: Address, flags: crate::SacAssetFlags) {
+        SacAssetFlagsRecorded {
+            token,
+            auth_required: flags.auth_required,
+            auth_revocable: flags.auth_revocable,
+            auth_immutable: flags.auth_immutable,
+            clawback_enabled: flags.clawback_enabled,
+        }
+        .publish(e);
+    }
+
+    pub fn emit_clawback_opt_in_requirement_set(e: &Env, admin: Address, required: bool) {
+        ClawbackOptInRequirementSet { admin, required }.publish(e);
+    }
+}
