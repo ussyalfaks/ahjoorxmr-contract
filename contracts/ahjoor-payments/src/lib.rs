@@ -1278,6 +1278,26 @@ pub enum DataKey2 {
     RefundContract,
     /// Persistent: installment payment plan
     PaymentPlan(u32),
+    /// Persistent: customer-purchased gift card keyed by its code hash
+    GiftCard(BytesN<32>),
+}
+
+/// Customer-purchased gift card for a merchant, redeemable by its holder.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GiftCard {
+    /// Merchant whose payments the card can be redeemed against.
+    pub merchant: Address,
+    /// Token the card is denominated in (held by the contract).
+    pub token: Address,
+    /// Customer who bought the card; may reclaim the balance after expiry.
+    pub purchaser: Address,
+    /// Current holder; the only address allowed to transfer or redeem.
+    pub holder: Address,
+    /// Remaining unredeemed balance in token units.
+    pub balance: i128,
+    /// Ledger timestamp after which redemption stops and the purchaser may reclaim.
+    pub expiry: u64,
 }
 
 /// Overflow DataKey3 — split from DataKey2 (50-variant limit).
@@ -4678,6 +4698,181 @@ impl AhjoorPaymentsContract {
             .persistent()
             .get(&DataKey2::Voucher(merchant, code_hash))
             .expect("Voucher not found")
+    }
+
+    /// Customer buys a gift card for `merchant` worth `amount` of `token`.
+    /// The contract holds the funds. The card is identified by `code_hash` and
+    /// starts out held by the purchaser, who can transfer it to another address.
+    /// `expiry` is a ledger timestamp after which the purchaser can reclaim any
+    /// unredeemed balance.
+    pub fn buy_gift_card(
+        env: Env,
+        purchaser: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        code_hash: BytesN<32>,
+        expiry: u64,
+    ) {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        if amount <= 0 {
+            panic!("Gift card amount must be positive");
+        }
+        if expiry <= env.ledger().timestamp() {
+            panic!("Gift card expiry must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Gift card with this code_hash already exists");
+        }
+
+        let client = token::Client::new(&env, &token);
+        client.transfer(&purchaser, &env.current_contract_address(), &amount);
+
+        let card = GiftCard {
+            merchant: merchant.clone(),
+            token,
+            purchaser: purchaser.clone(),
+            holder: purchaser.clone(),
+            balance: amount,
+            expiry,
+        };
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_purchased(&env, code_hash, merchant, purchaser, amount, expiry);
+    }
+
+    /// Current holder transfers the gift card to `new_holder`.
+    pub fn transfer_gift_card(
+        env: Env,
+        holder: Address,
+        code_hash: BytesN<32>,
+        new_holder: Address,
+    ) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can transfer it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+
+        card.holder = new_holder.clone();
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_transferred(&env, code_hash, holder, new_holder);
+    }
+
+    /// Current holder redeems `amount` of the gift card against the card's merchant.
+    /// The amount is paid from the contract to the merchant. Partial redemptions
+    /// reduce the remaining balance.
+    pub fn redeem_gift_card(env: Env, holder: Address, code_hash: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        if amount <= 0 {
+            panic!("Redemption amount must be positive");
+        }
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can redeem it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+        if amount > card.balance {
+            panic!("Redemption amount exceeds gift card balance");
+        }
+
+        card.balance -= amount;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &card.merchant, &amount);
+
+        events::emit_gift_card_redeemed(
+            &env,
+            code_hash,
+            holder,
+            card.merchant.clone(),
+            amount,
+            card.balance,
+        );
+    }
+
+    /// Purchaser reclaims the unredeemed balance of a gift card after its expiry.
+    pub fn reclaim_gift_card(env: Env, purchaser: Address, code_hash: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.purchaser != purchaser {
+            panic!("Only the gift card purchaser can reclaim it");
+        }
+        if env.ledger().timestamp() <= card.expiry {
+            panic!("Gift card has not expired");
+        }
+
+        let amount = card.balance;
+        if amount <= 0 {
+            panic!("Gift card has no remaining balance");
+        }
+
+        card.balance = 0;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &purchaser, &amount);
+
+        events::emit_gift_card_reclaimed(&env, code_hash, purchaser, amount);
+        amount
+    }
+
+    /// Get gift card details by code hash.
+    pub fn get_gift_card(env: Env, code_hash: BytesN<32>) -> GiftCard {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::GiftCard(code_hash))
+            .expect("Gift card not found")
     }
 
     /// Create a payment with an optional voucher code hash for discount.
@@ -13680,6 +13875,7 @@ mod test_notification_keys;
 
 #[cfg(test)]
 mod test_external_id_multisig_voucher;
+mod test_gift_card;
 
 #[cfg(test)]
 mod test_merchant_ban;
