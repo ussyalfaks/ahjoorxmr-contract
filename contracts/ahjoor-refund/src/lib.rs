@@ -1,7 +1,8 @@
 #![no_std]
 use ahjoor_token_whitelist::TokenWhitelistClient;
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address, Bytes,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    xdr::ToXdr, Address, Bytes,
     BytesN, Env, Map, String, Symbol, Vec,
 };
 
@@ -453,7 +454,24 @@ pub enum DataKey3 {
     RefundPreferredToken(u32),
     /// #1170: What a processed refund actually paid the customer.
     RefundPayout(u32),
+    /// #1283: Max total a delegate may approve in a rolling 24h window: (merchant, delegate) → i128.
+    /// Absent = no daily cap.
+    DelegateDailyCap(Address, Address),
+    /// #1283: Delegate approvals inside the rolling window: (merchant, delegate) → Vec<(ledger timestamp, amount)>.
+    DelegateDailyApprovals(Address, Address),
 }
+
+/// #1283: Typed errors returned by the refund contract.
+/// Code 4009 sits in the refund range (4000–4099) of the `ahjoor-errors` registry.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefundError {
+    /// A delegate's approvals in the rolling 24h window would exceed its daily cap.
+    DelegateDailyCapExceeded = 4009,
+}
+
+/// #1283: Length of the rolling window over which a delegate's daily cap applies.
+const DELEGATE_DAILY_WINDOW_SECONDS: u64 = 86_400;
 
 /// #1170: Record of what a processed refund actually paid the customer.
 #[contracttype]
@@ -1517,6 +1535,7 @@ impl AhjoorRefundContract {
 
         if is_delegate {
             Self::enforce_delegate_cap(&env, &refund.merchant, &admin, refund.amount);
+            Self::consume_delegate_daily_allowance(&env, &refund.merchant, &admin, refund.amount);
         }
 
         if refund.status != RefundStatus::Requested
@@ -1924,6 +1943,7 @@ impl AhjoorRefundContract {
 
         if is_delegate {
             Self::enforce_delegate_cap(&env, &refund.merchant, &admin, refund.amount);
+            Self::consume_delegate_daily_allowance(&env, &refund.merchant, &admin, refund.amount);
         }
 
         if refund.status != RefundStatus::Requested
@@ -2499,6 +2519,12 @@ impl AhjoorRefundContract {
         env.storage()
             .persistent()
             .remove(&DataKey3::DelegateApproveCap(merchant.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::DelegateDailyApprovals(merchant.clone(), delegate.clone()));
 
         env.storage().persistent().set(&key, &new_delegates);
         env.storage().persistent().extend_ttl(
@@ -2539,6 +2565,61 @@ impl AhjoorRefundContract {
             });
         }
         out
+    }
+
+    /// #1283: Set or clear (`None`) a delegate's rolling 24-hour approval cap.
+    /// The cap bounds the total amount the delegate may approve in any 24h window,
+    /// on top of the per-approval cap from #1174. Only the merchant can call this.
+    pub fn set_delegate_daily_cap(
+        env: Env,
+        merchant: Address,
+        delegate: Address,
+        daily_cap: Option<i128>,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if let Some(cap) = daily_cap {
+            if cap <= 0 {
+                panic!("Delegate daily cap must be positive");
+            }
+        }
+        if !Self::is_merchant_delegate(&env, &merchant, &delegate) {
+            panic!("Address is not a delegate");
+        }
+
+        let key = DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone());
+        if let Some(cap) = daily_cap {
+            env.storage().persistent().set(&key, &cap);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+
+        events::emit_delegate_daily_cap_set(&env, merchant, delegate, daily_cap);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1283: Remaining amount `delegate` may still approve for `merchant` in the
+    /// rolling 24-hour window. `None` means the delegate has no daily cap.
+    pub fn get_delegate_daily_allowance(
+        env: Env,
+        merchant: Address,
+        delegate: Address,
+    ) -> Option<i128> {
+        let cap: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()))?;
+        let spent = Self::delegate_daily_spent(&env, &merchant, &delegate);
+        Some(cap.saturating_sub(spent).max(0))
     }
 
     // -------------------------------------------------------------------------
@@ -4821,6 +4902,73 @@ impl AhjoorRefundContract {
                 panic!("Refund amount exceeds delegate approval cap");
             }
         }
+    }
+
+    /// #1283: Approvals by `delegate` for `merchant` still inside the rolling window.
+    /// An approval at time `t` counts until `t + DELEGATE_DAILY_WINDOW_SECONDS`.
+    fn delegate_daily_approvals_in_window(
+        env: &Env,
+        merchant: &Address,
+        delegate: &Address,
+    ) -> Vec<(u64, i128)> {
+        let now = env.ledger().timestamp();
+        let approvals: Vec<(u64, i128)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyApprovals(
+                merchant.clone(),
+                delegate.clone(),
+            ))
+            .unwrap_or(Vec::new(env));
+        let mut kept = Vec::new(env);
+        for (at, amount) in approvals.iter() {
+            if at.saturating_add(DELEGATE_DAILY_WINDOW_SECONDS) > now {
+                kept.push_back((at, amount));
+            }
+        }
+        kept
+    }
+
+    /// #1283: Total `delegate` has approved for `merchant` in the rolling window.
+    fn delegate_daily_spent(env: &Env, merchant: &Address, delegate: &Address) -> i128 {
+        let mut spent: i128 = 0;
+        for (_, amount) in Self::delegate_daily_approvals_in_window(env, merchant, delegate).iter()
+        {
+            spent = spent.saturating_add(amount);
+        }
+        spent
+    }
+
+    /// #1283: Panic with `RefundError::DelegateDailyCapExceeded` if approving `amount`
+    /// would take `delegate` past its rolling daily cap; otherwise record the approval.
+    /// Approvals are recorded even when the delegate has no cap, so a cap set later
+    /// still counts approvals made earlier in the window.
+    fn consume_delegate_daily_allowance(
+        env: &Env,
+        merchant: &Address,
+        delegate: &Address,
+        amount: i128,
+    ) {
+        let mut approvals = Self::delegate_daily_approvals_in_window(env, merchant, delegate);
+        let cap: Option<i128> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()));
+        if let Some(cap) = cap {
+            let spent = Self::delegate_daily_spent(env, merchant, delegate);
+            if spent.saturating_add(amount) > cap {
+                panic_with_error!(env, RefundError::DelegateDailyCapExceeded);
+            }
+        }
+
+        approvals.push_back((env.ledger().timestamp(), amount));
+        let key = DataKey3::DelegateDailyApprovals(merchant.clone(), delegate.clone());
+        env.storage().persistent().set(&key, &approvals);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
     }
 
     fn save_refund(env: &Env, refund: &Refund) {
@@ -8607,6 +8755,9 @@ mod test_reason_auto_approve;
 
 #[cfg(test)]
 mod test_delegate_caps;
+
+#[cfg(test)]
+mod test_delegate_daily_caps;
 
 #[cfg(test)]
 mod test_revoke_approval;
