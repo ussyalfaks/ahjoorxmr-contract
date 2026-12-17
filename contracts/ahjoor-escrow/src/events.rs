@@ -2100,3 +2100,63 @@ pub fn emit_multi_asset_escrow_refunded(e: &Env, escrow_id: u32, asset_count: u3
     }
     .publish(e);
 }
+
+/// Event: A basis-point share of every asset in a multi-asset escrow released to its seller(s).
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowPartiallyReleased {
+    pub escrow_id: u32,
+    pub release_bps: u32,
+}
+
+pub fn emit_multi_asset_escrow_partially_released(e: &Env, escrow_id: u32, release_bps: u32) {
+    MultiAssetEscrowPartiallyReleased {
+        escrow_id,
+        release_bps,
+    }
+    .publish(e);
+}
+
+/// Event: A multi-asset escrow was disputed by the buyer or a seller.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowDisputed {
+    pub escrow_id: u32,
+    pub disputer: Address,
+    pub reason: String,
+}
+
+pub fn emit_multi_asset_escrow_disputed(e: &Env, escrow_id: u32, disputer: Address, reason: String) {
+    MultiAssetEscrowDisputed {
+        escrow_id,
+        disputer,
+        reason,
+    }
+    .publish(e);
+}
+
+/// Event: The arbiter resolved a disputed multi-asset escrow with a buyer percentage.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetDisputeResolved {
+    pub escrow_id: u32,
+    pub arbiter: Address,
+    pub buyer_percent: u32,
+    pub rationale_hash: BytesN<32>,
+}
+
+pub fn emit_multi_asset_dispute_resolved(
+    e: &Env,
+    escrow_id: u32,
+    arbiter: Address,
+    buyer_percent: u32,
+    rationale_hash: BytesN<32>,
+) {
+    MultiAssetDisputeResolved {
+        escrow_id,
+        arbiter,
+        buyer_percent,
+        rationale_hash,
+    }
+    .publish(e);
+}

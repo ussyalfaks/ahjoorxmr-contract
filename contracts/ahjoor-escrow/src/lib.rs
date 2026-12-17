@@ -399,7 +399,7 @@ pub enum EscrowErrorExt5 {
     DuplicateTokenInAssetList = 39,
     /// Multi-asset escrow: each asset's amount must be positive.
     AssetAmountMustBePositive = 40,
-    /// Multi-asset escrow: the escrow is not in the Active status required for this action.
+    /// Multi-asset escrow: the escrow is not in an open status (Active or PartiallyReleased) for this action.
     MultiAssetEscrowNotActive = 41,
     /// Multi-asset escrow: only the buyer or arbiter may release the escrow.
     OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow = 42,
@@ -407,6 +407,14 @@ pub enum EscrowErrorExt5 {
     OnlyBuyerOrArbiterCanRefundMultiAssetEscrow = 43,
     /// Multi-asset escrow: the buyer may only self-refund after the deadline has passed.
     RefundNotYetAvailableBeforeDeadline = 44,
+    /// Multi-asset escrow: a partial release must be between 1 and 10 000 bps.
+    MultiAssetReleaseBpsOutOfRange = 45,
+    /// Multi-asset escrow: the escrow is not in the Disputed status required for resolution.
+    MultiAssetEscrowNotDisputed = 46,
+    /// Multi-asset escrow: only the buyer or one of the sellers may dispute the escrow.
+    OnlyBuyerOrSellerCanDisputeMultiAssetEscrow = 47,
+    /// Multi-asset escrow: only the arbiter may resolve a dispute on the escrow.
+    OnlyArbiterCanResolveMultiAssetDispute = 48,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -608,8 +616,9 @@ pub struct AssetAllocation {
 }
 
 /// An escrow that locks several distinct tokens at once under one buyer/seller
-/// agreement. All assets move together: release and refund are all-or-nothing
-/// across every asset in `assets`.
+/// agreement. All assets move together: a partial release takes the same bps
+/// share of every asset in `assets`, and release, refund and dispute resolution
+/// settle the remaining balance of every asset together.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MultiAssetEscrow {
@@ -9440,30 +9449,48 @@ impl AhjoorEscrowContract {
     fn transfer_multi_asset_to_sellers(env: &Env, escrow: &MultiAssetEscrow) {
         for i in 0..escrow.assets.len() {
             let asset = escrow.assets.get(i).unwrap();
-            let client = token::Client::new(env, &asset.token);
-
-            if escrow.sellers.len() <= 1 {
-                let recipient = escrow.sellers.get(0).unwrap().0;
-                client.transfer(&env.current_contract_address(), &recipient, &asset.amount);
-                continue;
-            }
-
-            let mut distributed: i128 = 0;
-            for j in 1..escrow.sellers.len() {
-                let (addr, bps) = escrow.sellers.get(j).unwrap();
-                let share = (asset.amount * bps as i128) / 10_000;
-                if share > 0 {
-                    client.transfer(&env.current_contract_address(), &addr, &share);
-                }
-                distributed += share;
-            }
-
-            let (first_seller, _) = escrow.sellers.get(0).unwrap();
-            let first_share = asset.amount - distributed;
-            if first_share > 0 {
-                client.transfer(&env.current_contract_address(), &first_seller, &first_share);
-            }
+            Self::transfer_amount_to_sellers(env, &asset.token, asset.amount, &escrow.sellers);
         }
+    }
+
+    /// Split `amount` of `token` from the contract across `sellers` by bps share.
+    /// The first seller absorbs integer-division dust.
+    fn transfer_amount_to_sellers(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+        sellers: &Vec<(Address, u32)>,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+        let client = token::Client::new(env, token);
+
+        if sellers.len() <= 1 {
+            let recipient = sellers.get(0).unwrap().0;
+            client.transfer(&env.current_contract_address(), &recipient, &amount);
+            return;
+        }
+
+        let mut distributed: i128 = 0;
+        for j in 1..sellers.len() {
+            let (addr, bps) = sellers.get(j).unwrap();
+            let share = (amount * bps as i128) / 10_000;
+            if share > 0 {
+                client.transfer(&env.current_contract_address(), &addr, &share);
+            }
+            distributed += share;
+        }
+
+        let (first_seller, _) = sellers.get(0).unwrap();
+        let first_share = amount - distributed;
+        if first_share > 0 {
+            client.transfer(&env.current_contract_address(), &first_seller, &first_share);
+        }
+    }
+
+    fn is_open_multi_asset_status(status: EscrowStatus) -> bool {
+        matches!(status, EscrowStatus::Active | EscrowStatus::PartiallyReleased)
     }
 
     fn next_receipt_id(env: &Env) -> u32 {
@@ -11229,8 +11256,8 @@ impl AhjoorEscrowContract {
 
     /// Create an escrow that locks several distinct tokens at once under one
     /// buyer/seller agreement. Funds for every asset in `assets` are pulled
-    /// from the buyer immediately. Release and refund act on all assets
-    /// together (all-or-nothing settlement).
+    /// from the buyer immediately. Partial release, release, refund and dispute
+    /// resolution act on all assets together.
     ///
     /// `sellers` must be empty (single-seller mode, wrapped at 10 000 bps) or
     /// a list of up to 5 `(address, bps)` pairs summing to exactly 10 000 bps.
@@ -11348,7 +11375,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::MultiAssetEscrow(escrow_id))
             .expect("Multi-asset escrow not found");
 
-        if escrow.status != EscrowStatus::Active {
+        if !Self::is_open_multi_asset_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
         }
         if caller != escrow.buyer && caller != escrow.arbiter {
@@ -11387,7 +11414,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::MultiAssetEscrow(escrow_id))
             .expect("Multi-asset escrow not found");
 
-        if escrow.status != EscrowStatus::Active {
+        if !Self::is_open_multi_asset_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
         }
         if caller != escrow.buyer && caller != escrow.arbiter {
@@ -11414,6 +11441,176 @@ impl AhjoorEscrowContract {
         );
 
         events::emit_multi_asset_escrow_refunded(&env, escrow_id, escrow.assets.len());
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Release `release_bps` (1–10 000) of every asset in a multi-asset escrow to
+    /// its seller(s). Each asset's released share is `amount * release_bps / 10_000`
+    /// (rounded down, so any remainder stays escrowed) and is split across sellers
+    /// the same way as a full release. Callable by the buyer or the arbiter. The
+    /// escrow becomes `Released` once every asset is fully paid out.
+    pub fn partial_release_multi_asset(env: Env, caller: Address, escrow_id: u32, release_bps: u32) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if !Self::is_open_multi_asset_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
+        }
+        if caller != escrow.buyer && caller != escrow.arbiter {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow);
+        }
+        if release_bps == 0 || release_bps > 10_000 {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetReleaseBpsOutOfRange);
+        }
+
+        let mut fully_paid = true;
+        for i in 0..escrow.assets.len() {
+            let mut asset = escrow.assets.get(i).unwrap();
+            let release_amount = asset.amount * release_bps as i128 / 10_000;
+            Self::transfer_amount_to_sellers(&env, &asset.token, release_amount, &escrow.sellers);
+            asset.amount -= release_amount;
+            if asset.amount > 0 {
+                fully_paid = false;
+            }
+            escrow.assets.set(i, asset);
+        }
+
+        escrow.status = if fully_paid {
+            EscrowStatus::Released
+        } else {
+            EscrowStatus::PartiallyReleased
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_escrow_partially_released(&env, escrow_id, release_bps);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Open a dispute on a multi-asset escrow, freezing it until the arbiter
+    /// resolves it with `resolve_multi_asset_dispute`. Callable by the buyer or
+    /// any of the escrow's sellers.
+    pub fn dispute_multi_asset_escrow(env: Env, caller: Address, escrow_id: u32, reason: String) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if !Self::is_open_multi_asset_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
+        }
+
+        let mut is_party = caller == escrow.buyer;
+        for i in 0..escrow.sellers.len() {
+            if escrow.sellers.get(i).unwrap().0 == caller {
+                is_party = true;
+            }
+        }
+        if !is_party {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanDisputeMultiAssetEscrow);
+        }
+
+        let old_status = escrow.status;
+        escrow.status = EscrowStatus::Disputed;
+        Self::update_dispute_count(&env, old_status, escrow.status);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_escrow_disputed(&env, escrow_id, caller, reason);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Arbiter resolves a disputed multi-asset escrow. `buyer_percent` (0–100) of
+    /// every asset's remaining balance goes to the buyer (rounded down); the rest
+    /// is split across sellers by bps, with dust going to the first seller.
+    pub fn resolve_multi_asset_dispute(
+        env: Env,
+        arbiter: Address,
+        escrow_id: u32,
+        buyer_percent: u32,
+        rationale_hash: BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        arbiter.require_auth();
+
+        if buyer_percent > 100 {
+            panic_with_error!(&env, EscrowErrorExt::BuyerPercentMustBeBetween0And100);
+        }
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if escrow.status != EscrowStatus::Disputed {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotDisputed);
+        }
+        if arbiter != escrow.arbiter {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyArbiterCanResolveMultiAssetDispute);
+        }
+
+        for i in 0..escrow.assets.len() {
+            let asset = escrow.assets.get(i).unwrap();
+            let buyer_share = asset.amount * buyer_percent as i128 / 100;
+            if buyer_share > 0 {
+                let client = token::Client::new(&env, &asset.token);
+                client.transfer(&env.current_contract_address(), &escrow.buyer, &buyer_share);
+            }
+            Self::transfer_amount_to_sellers(
+                &env,
+                &asset.token,
+                asset.amount - buyer_share,
+                &escrow.sellers,
+            );
+        }
+
+        let old_status = escrow.status;
+        escrow.status = EscrowStatus::Resolved;
+        Self::update_dispute_count(&env, old_status, escrow.status);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_dispute_resolved(&env, escrow_id, arbiter, buyer_percent, rationale_hash);
 
         env.storage()
             .instance()
