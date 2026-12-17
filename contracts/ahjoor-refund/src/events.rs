@@ -1103,6 +1103,64 @@ pub fn emit_store_credit_redeemed(
     .publish(e);
 }
 
+/// Event: Expired store credit converted into a token refund from the merchant reserve (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConverted {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub amount: i128,
+    pub remaining_reserve: i128,
+}
+
+pub fn emit_store_credit_converted(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    amount: i128,
+    remaining_reserve: i128,
+) {
+    StoreCreditConverted {
+        refund_id,
+        merchant,
+        customer,
+        amount,
+        remaining_reserve,
+    }
+    .publish(e);
+}
+
+/// Event: Store-credit conversion deferred because the available reserve cannot cover it (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConversionDeferred {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub required: i128,
+    pub available_reserve: i128,
+}
+
+pub fn emit_store_credit_conversion_deferred(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    required: i128,
+    available_reserve: i128,
+) {
+    StoreCreditConversionDeferred {
+        refund_id,
+        merchant,
+        customer,
+        required,
+        available_reserve,
+    }
+    .publish(e);
+}
+
 // ─── Feature: Escalating Mediation Timeline ──────────────────────────────────
 
 #[contractevent]

@@ -453,6 +453,10 @@ pub enum DataKey3 {
     RefundPreferredToken(u32),
     /// #1170: What a processed refund actually paid the customer.
     RefundPayout(u32),
+    /// #1278: Merchant-wide opt-in: expired store credit converts to a token refund.
+    StoreCreditConversionDefault(Address),
+    /// #1278: Per-voucher opt-in keyed by (merchant, customer).
+    StoreCreditConversionOptIn(Address, Address),
 }
 
 /// #1170: Record of what a processed refund actually paid the customer.
@@ -2175,6 +2179,157 @@ impl AhjoorRefundContract {
             .persistent()
             .get(&DataKey::StoreCredit(merchant, customer))
             .expect("StoreCreditNotFound")
+    }
+
+    /// #1278: Merchant opts all of its store credit into expiry conversion (or out).
+    pub fn set_store_credit_conversion_default(env: Env, merchant: Address, enabled: bool) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey3::StoreCreditConversionDefault(merchant);
+        env.storage().persistent().set(&key, &enabled);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    /// #1278: Merchant opts a single store-credit voucher into expiry conversion (or out).
+    /// The voucher must exist. A voucher is convertible if either this flag or the
+    /// merchant-wide default is set.
+    pub fn set_store_credit_conversion(
+        env: Env,
+        merchant: Address,
+        customer: Address,
+        enabled: bool,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::StoreCredit(merchant.clone(), customer.clone()))
+        {
+            panic!("StoreCreditNotFound");
+        }
+
+        let key = DataKey3::StoreCreditConversionOptIn(merchant, customer);
+        env.storage().persistent().set(&key, &enabled);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    /// #1278: Whether a voucher is convertible to a token refund on expiry.
+    pub fn get_store_credit_conversion(env: Env, merchant: Address, customer: Address) -> bool {
+        Self::store_credit_conversion_enabled(&env, &merchant, &customer)
+    }
+
+    /// #1278: Converts the remaining balance of an expired, opted-in store credit into a
+    /// token refund paid to the credit holder from the merchant's available canonical
+    /// reserve. Callable by anyone once the credit has expired.
+    ///
+    /// The conversion is all-or-nothing. If the available reserve cannot cover the whole
+    /// balance, a `StoreCreditConversionDeferred` event is emitted, nothing else changes,
+    /// and 0 is returned so the conversion can be retried after the reserve is topped up.
+    /// Returns the amount paid out.
+    pub fn convert_expired_store_credit(env: Env, merchant: Address, customer: Address) -> i128 {
+        Self::require_not_paused(&env);
+
+        let credit_key = DataKey::StoreCredit(merchant.clone(), customer.clone());
+        let mut credit: StoreCredit = env
+            .storage()
+            .persistent()
+            .get(&credit_key)
+            .expect("StoreCreditNotFound");
+
+        if env.ledger().sequence() as u64 <= credit.expiry_ledger {
+            panic!("StoreCreditNotExpired");
+        }
+        if !Self::store_credit_conversion_enabled(&env, &merchant, &customer) {
+            panic!("StoreCreditConversionNotEnabled");
+        }
+
+        let amount = credit.credit_amount;
+        if amount <= 0 {
+            panic!("StoreCreditExhausted");
+        }
+
+        let balance_key = DataKey2::MerchantReserveBalance(merchant.clone());
+        let balance: i128 = env.storage().persistent().get(&balance_key).unwrap_or(0);
+        let available = (balance - Self::reserve_locked(&env, &merchant)).max(0);
+
+        let reserve_token: Option<Address> = env.storage().instance().get(&DataKey2::ReserveToken);
+        let token = match reserve_token {
+            Some(t) if available >= amount => t,
+            _ => {
+                events::emit_store_credit_conversion_deferred(
+                    &env,
+                    credit.refund_id,
+                    merchant,
+                    customer,
+                    amount,
+                    available,
+                );
+                return 0;
+            }
+        };
+
+        credit.credit_amount = 0;
+        env.storage().persistent().set(&credit_key, &credit);
+        env.storage().persistent().extend_ttl(
+            &credit_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let remaining_reserve = balance - amount;
+        env.storage()
+            .persistent()
+            .set(&balance_key, &remaining_reserve);
+        env.storage().persistent().extend_ttl(
+            &balance_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &customer,
+            &amount,
+        );
+
+        events::emit_store_credit_converted(
+            &env,
+            credit.refund_id,
+            merchant,
+            customer,
+            amount,
+            remaining_reserve,
+        );
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        amount
+    }
+
+    fn store_credit_conversion_enabled(env: &Env, merchant: &Address, customer: &Address) -> bool {
+        let merchant_default: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::StoreCreditConversionDefault(merchant.clone()))
+            .unwrap_or(false);
+        merchant_default
+            || env
+                .storage()
+                .persistent()
+                .get(&DataKey3::StoreCreditConversionOptIn(
+                    merchant.clone(),
+                    customer.clone(),
+                ))
+                .unwrap_or(false)
     }
 
     /// Admin sets the maximum voucher bonus in basis points (e.g. 500 = 5% above refund amount).
@@ -8613,6 +8768,9 @@ mod test_deadline_boundaries;
 // setup used by the other test modules before re-enabling.
 #[cfg(any())]
 mod test_store_credit;
+
+#[cfg(test)]
+mod test_store_credit_conversion;
 
 #[cfg(test)]
 mod test_getters;
