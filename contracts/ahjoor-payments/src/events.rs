@@ -1773,6 +1773,109 @@ pub fn emit_voucher_exhausted(e: &Env, merchant: Address, code_hash: soroban_sdk
     );
 }
 
+pub fn emit_gift_card_purchased(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    purchaser: Address,
+    amount: i128,
+    expiry: u64,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardPurchased"),),
+        (code_hash, merchant, purchaser, amount, expiry),
+    );
+}
+
+pub fn emit_gift_card_transferred(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    from: Address,
+    to: Address,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardTransferred"),),
+        (code_hash, from, to),
+    );
+}
+
+pub fn emit_gift_card_redeemed(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    holder: Address,
+    merchant: Address,
+    amount: i128,
+    remaining: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardRedeemed"),),
+        (code_hash, holder, merchant, amount, remaining),
+    );
+}
+
+pub fn emit_gift_card_reclaimed(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    purchaser: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardReclaimed"),),
+        (code_hash, purchaser, amount),
+    );
+}
+
+pub fn emit_campaign_created(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    token: Address,
+    goal: i128,
+    deadline: u64,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignCreated"),),
+        (campaign_id, merchant, token, goal, deadline),
+    );
+}
+
+pub fn emit_campaign_pledged(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    backer: Address,
+    amount: i128,
+    raised: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignPledged"),),
+        (campaign_id, backer, amount, raised),
+    );
+}
+
+pub fn emit_campaign_settled(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignSettled"),),
+        (campaign_id, merchant, amount),
+    );
+}
+
+pub fn emit_campaign_pledge_reclaimed(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    backer: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignPledgeReclaimed"),),
+        (campaign_id, backer, amount),
+    );
+}
+
 // External ID indexing event
 pub fn emit_payment_indexed_by_external_id(
     e: &Env,
