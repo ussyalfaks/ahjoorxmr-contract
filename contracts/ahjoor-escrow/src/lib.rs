@@ -1303,6 +1303,20 @@ pub struct EscrowManifest {
     pub insurance_token: Option<Address>,
 }
 
+/// Aggregate view returned by `get_escrow_details`. Optional sub-records are
+/// `None` when the feature is absent for this escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowDetails {
+    pub escrow: Escrow,
+    pub status_history: Vec<(EscrowStatus, u64)>,
+    pub dispute: Option<Dispute>,
+    pub milestones: Option<Vec<Milestone>>,
+    pub inspector_report: Option<InspectorReport>,
+    pub release_schedule: Option<Vec<ReleaseTranche>>,
+    pub settlement_offer: Option<SettlementOffer>,
+}
+
 mod oracle {
     use crate::PriceData;
     use soroban_sdk::{contractclient, Address, Env};
@@ -5329,6 +5343,32 @@ impl AhjoorEscrowContract {
             .persistent()
             .get(&DataKey::Escrow(escrow_id))
             .expect("Escrow not found")
+    }
+
+    /// Aggregate read of an escrow and its optional sub-records in one call.
+    /// Absent features are returned as `None` (or an empty history) instead of
+    /// panicking. Values match the individual getters they mirror.
+    pub fn get_escrow_details(env: Env, escrow_id: u32) -> EscrowDetails {
+        let escrow = Self::get_escrow(env.clone(), escrow_id);
+        let status_history = Self::get_escrow_status_history(env.clone(), escrow_id);
+        let dispute = env.storage().persistent().get(&DataKey::Dispute(escrow_id));
+        let milestones = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<Milestone>>(&DataKey::EscrowMilestones(escrow_id));
+        let inspector_report = Self::get_inspector_report(env.clone(), escrow_id);
+        let release_schedule = Some(Self::get_release_schedule(env.clone(), escrow_id))
+            .filter(|schedule| !schedule.is_empty());
+        let settlement_offer = Self::get_settlement_offer(env.clone(), escrow_id);
+        EscrowDetails {
+            escrow,
+            status_history,
+            dispute,
+            milestones,
+            inspector_report,
+            release_schedule,
+            settlement_offer,
+        }
     }
 
     /// #719: Get a multi-buyer escrow's participant list, per-buyer
@@ -11494,3 +11534,6 @@ mod test_multi_asset_escrow;
 
 #[cfg(test)]
 mod test_revision_requests;
+
+#[cfg(test)]
+mod test_escrow_details;
