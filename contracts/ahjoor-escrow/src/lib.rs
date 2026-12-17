@@ -1064,6 +1064,8 @@ pub enum DataKey3 {
     MaxOpenDisputesPerBuyer,
     /// #1255: Persistent: number of escrows in a dispute state held by a buyer.
     BuyerOpenDisputeCount(Address),
+    /// #1254: Instance: per-token protocol fee override (bps). Absent = global fee applies.
+    TokenProtocolFeeBps(Address),
 }
 
 /// #1257: A reputation tier for protocol fee discounts. A buyer whose registry
@@ -3764,7 +3766,7 @@ impl AhjoorEscrowContract {
             Self::record_bounty_disbursement(env, escrow_id, arbiter_fee);
         }
 
-        let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id);
+        let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id, &escrow.token);
         let full_protocol_fee = (escrow.amount * fee_bps as i128) / 10_000;
 
         // Fee sponsorship: a full refund to the buyer returns the sponsorship;
@@ -4705,6 +4707,37 @@ impl AhjoorEscrowContract {
         (fee_bps, fee_recipient)
     }
 
+    /// #1254: Admin sets (`Some(fee_bps)`) or removes (`None`) a protocol fee override
+    /// for `token`. An override replaces the global fee for escrows in that token and
+    /// is bounded by the same maximum as `update_protocol_fee`.
+    pub fn set_token_protocol_fee_override(
+        env: Env,
+        admin: Address,
+        token: Address,
+        fee_bps: Option<u32>,
+    ) {
+        Self::require_admin(&env, &admin);
+        let key = DataKey3::TokenProtocolFeeBps(token);
+        match fee_bps {
+            Some(bps) => {
+                if bps > MAX_PROTOCOL_FEE_BPS {
+                    panic_with_error!(&env, EscrowErrorExt::FeeExceedsMaximum200Bps);
+                }
+                env.storage().instance().set(&key, &bps);
+            }
+            None => env.storage().instance().remove(&key),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1254: Protocol fee bps charged on escrows in `token`: the token's override if set,
+    /// otherwise the global protocol fee.
+    pub fn get_protocol_fee_for_token(env: Env, token: Address) -> u32 {
+        Self::protocol_fee_bps_for_token(&env, &token)
+    }
+
     /// #1257: Admin sets (or clears with `None`) the reputation registry used to
     /// discount buyers' protocol fees at escrow creation.
     pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
@@ -4781,7 +4814,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::FeeAlreadySponsored);
         }
 
-        let fee_bps = Self::effective_protocol_fee_bps(&env, escrow_id);
+        let fee_bps = Self::effective_protocol_fee_bps(&env, escrow_id, &escrow.token);
         let amount = (escrow.amount * fee_bps as i128) / 10_000;
         if amount <= 0 {
             panic_with_error!(&env, EscrowErrorExt5::NoProtocolFeeToSponsor);
@@ -4820,13 +4853,26 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::FeeSponsorship(escrow_id))
     }
 
-    /// #1257: Protocol fee bps for `escrow_id`, net of its creation-time reputation discount.
-    fn effective_protocol_fee_bps(env: &Env, escrow_id: u32) -> u32 {
-        let fee_bps: u32 = env
+    /// #1254: Protocol fee bps for `token`: its override if set, otherwise the global fee.
+    fn protocol_fee_bps_for_token(env: &Env, token: &Address) -> u32 {
+        match env
             .storage()
             .instance()
-            .get(&DataKey::ProtocolFeeBps)
-            .unwrap_or(0);
+            .get::<_, u32>(&DataKey3::TokenProtocolFeeBps(token.clone()))
+        {
+            Some(bps) => bps,
+            None => env
+                .storage()
+                .instance()
+                .get(&DataKey::ProtocolFeeBps)
+                .unwrap_or(0),
+        }
+    }
+
+    /// #1257: Protocol fee bps for `escrow_id`, net of its creation-time reputation discount.
+    /// #1254: The base fee is the override for the escrow's `token`, if any.
+    fn effective_protocol_fee_bps(env: &Env, escrow_id: u32, token: &Address) -> u32 {
+        let fee_bps = Self::protocol_fee_bps_for_token(env, token);
         let discount_bps: u32 = env
             .storage()
             .persistent()
@@ -4934,7 +4980,7 @@ impl AhjoorEscrowContract {
     /// from the sponsorship so the seller receives the full amount.
     fn settle_fee_sponsorship_on_release(env: &Env, escrow_id: u32, token: &Address) {
         if let Some(sponsorship) = Self::active_fee_sponsorship(env, escrow_id) {
-            let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id);
+            let fee_bps = Self::effective_protocol_fee_bps(env, escrow_id, token);
             let fee_due = (sponsorship.escrow_amount * fee_bps as i128) / 10_000;
             Self::consume_fee_sponsorship(env, escrow_id, token, fee_due);
         }
@@ -11749,3 +11795,6 @@ mod test_reputation_fee_discount;
 
 #[cfg(test)]
 mod test_buyer_dispute_cap;
+
+#[cfg(test)]
+mod test_token_protocol_fee;
