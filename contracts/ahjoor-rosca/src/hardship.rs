@@ -170,7 +170,10 @@ pub(crate) fn request(env: &Env, member: &Address, round: u32, reduced_amount: i
             .unwrap_or(Map::new(env));
         let still_counts = proposals
             .get(previous_id)
-            .map(|p| p.status != ProposalStatus::Rejected)
+            .map(|p| {
+                // Rejected or withdrawn requests don't use up the cycle's slot.
+                p.status != ProposalStatus::Rejected && p.status != ProposalStatus::Cancelled
+            })
             .unwrap_or(false);
         if still_counts {
             panic_with_error!(env, ExtError3::HardshipAlreadyUsedThisCycle);

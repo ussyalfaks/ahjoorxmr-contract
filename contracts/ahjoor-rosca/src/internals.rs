@@ -805,6 +805,8 @@ pub(crate) fn reset_round_state(env: &Env, current_round: u32) {
         }
         // Apply any governance-approved contribution amount for this cycle.
         contribution_amount::apply_pending(env, cycle_number, new_round);
+        // Hand the admin role to the next eligible member, if opted in.
+        crate::admin_rotation::on_cycle_start(env, cycle_number);
         let members: Vec<Address> = env
             .storage()
             .instance()
@@ -1118,6 +1120,7 @@ pub(crate) fn add_member_internal(env: &Env, new_member: &Address) {
     }
     bans::require_not_banned(env, new_member);
     charter::require_charter_acknowledged(env, new_member);
+    crate::reputation::require_min_combined_score(env, new_member);
     increment_membership_count(env, new_member);
     members.push_back(new_member.clone());
     env.storage().instance().set(&DataKey::Members, &members);
