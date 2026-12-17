@@ -409,6 +409,30 @@ pub enum EscrowErrorExt5 {
     RefundNotYetAvailableBeforeDeadline = 44,
 }
 
+/// #1259: Error codes for arbiter evidence requests.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscrowErrorExt6 {
+    /// Only the escrow's assigned arbiter may request additional evidence.
+    OnlyArbiterCanRequestEvidence = 1,
+    /// Evidence can only be requested while the escrow is disputed.
+    EvidenceRequestOnlyAllowedDisputedEscrow = 2,
+    /// The requested party must be the buyer or the seller.
+    EvidenceRequestedPartyMustBeBuyerOrSeller = 3,
+    /// The response window must be a positive number of seconds.
+    EvidenceResponseWindowMustBePositive = 4,
+    /// An evidence request is already open (unanswered and not expired) for this escrow.
+    EvidenceRequestAlreadyOpen = 5,
+    /// There is no open evidence request for this escrow.
+    NoOpenEvidenceRequest = 6,
+    /// Only the party named in the evidence request may respond to it.
+    OnlyRequestedPartyCanRespondToEvidenceRequest = 7,
+    /// The response deadline for the evidence request has passed.
+    EvidenceResponseDeadlinePassed = 8,
+    /// The response deadline has not passed yet, so the request cannot expire.
+    EvidenceResponseDeadlineNotPassed = 9,
+}
+
 /// #977: Mutual settlement offer for a disputed escrow.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -753,6 +777,21 @@ pub struct RevisionRequest {
     pub response_deadline: u64,
 }
 
+/// #1259: Arbiter request for additional evidence from one party of a disputed escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceRequest {
+    pub request_id: u32,
+    pub requested_by: Address,
+    pub requested_party: Address,
+    pub requested_at: u64,
+    pub response_deadline: u64,
+    pub response_hash: Option<BytesN<32>>,
+    pub responded_at: Option<u64>,
+    /// Set by `expire_evidence_request` once the deadline passed without a response.
+    pub expired: bool,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowTemplateConfig {
@@ -1048,6 +1087,10 @@ pub enum DataKey3 {
     MultiAssetEscrowCounter,
     /// multi_asset_escrow_id -> MultiAssetEscrow
     MultiAssetEscrow(u32),
+    /// #1259: latest arbiter evidence request per escrow (escrow_id -> EvidenceRequest)
+    EvidenceRequest(u32),
+    /// #1259: evidence request counter per escrow
+    EvidenceRequestCounter(u32),
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -2977,6 +3020,177 @@ impl AhjoorEscrowContract {
         }
 
         all
+    }
+
+    /// #1259: Arbiter asks the buyer or seller of a disputed escrow for additional
+    /// evidence, with a response window in seconds. Only one open request per escrow.
+    pub fn request_evidence(
+        env: Env,
+        arbiter: Address,
+        escrow_id: u32,
+        party: Address,
+        response_window_seconds: u64,
+    ) {
+        Self::require_not_paused(&env);
+        arbiter.require_auth();
+
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if escrow.status != EscrowStatus::Disputed
+            && escrow.status != EscrowStatus::PartiallyDisputed
+        {
+            panic_with_error!(&env, EscrowErrorExt6::EvidenceRequestOnlyAllowedDisputedEscrow);
+        }
+
+        if arbiter != escrow.arbiter {
+            panic_with_error!(&env, EscrowErrorExt6::OnlyArbiterCanRequestEvidence);
+        }
+
+        if party != escrow.buyer && party != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt6::EvidenceRequestedPartyMustBeBuyerOrSeller);
+        }
+
+        if response_window_seconds == 0 {
+            panic_with_error!(&env, EscrowErrorExt6::EvidenceResponseWindowMustBePositive);
+        }
+
+        let key = DataKey3::EvidenceRequest(escrow_id);
+        if let Some(existing) = env.storage().persistent().get::<_, EvidenceRequest>(&key) {
+            if existing.response_hash.is_none() && !existing.expired {
+                panic_with_error!(&env, EscrowErrorExt6::EvidenceRequestAlreadyOpen);
+            }
+        }
+
+        let counter_key = DataKey3::EvidenceRequestCounter(escrow_id);
+        let previous_count: u32 = env.storage().persistent().get(&counter_key).unwrap_or(0);
+        let request_id = previous_count + 1;
+
+        let now = env.ledger().timestamp();
+        let response_deadline = now.saturating_add(response_window_seconds);
+        let request = EvidenceRequest {
+            request_id,
+            requested_by: arbiter.clone(),
+            requested_party: party.clone(),
+            requested_at: now,
+            response_deadline,
+            response_hash: None,
+            responded_at: None,
+            expired: false,
+        };
+
+        env.storage().persistent().set(&key, &request);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        env.storage().persistent().set(&counter_key, &request_id);
+        env.storage().persistent().extend_ttl(
+            &counter_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_evidence_requested(
+            &env,
+            escrow_id,
+            request_id,
+            arbiter,
+            party,
+            response_deadline,
+        );
+    }
+
+    /// #1259: The party named in the open evidence request answers it with an
+    /// evidence hash. Must be called on or before the response deadline.
+    pub fn respond_evidence_request(
+        env: Env,
+        party: Address,
+        escrow_id: u32,
+        evidence_hash: BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        party.require_auth();
+
+        let key = DataKey3::EvidenceRequest(escrow_id);
+        let mut request: EvidenceRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt6::NoOpenEvidenceRequest));
+
+        if request.response_hash.is_some() || request.expired {
+            panic_with_error!(&env, EscrowErrorExt6::NoOpenEvidenceRequest);
+        }
+
+        if party != request.requested_party {
+            panic_with_error!(&env, EscrowErrorExt6::OnlyRequestedPartyCanRespondToEvidenceRequest);
+        }
+
+        let now = env.ledger().timestamp();
+        if now > request.response_deadline {
+            panic_with_error!(&env, EscrowErrorExt6::EvidenceResponseDeadlinePassed);
+        }
+
+        request.response_hash = Some(evidence_hash.clone());
+        request.responded_at = Some(now);
+
+        env.storage().persistent().set(&key, &request);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_evidence_request_responded(
+            &env,
+            escrow_id,
+            request.request_id,
+            party,
+            evidence_hash,
+        );
+    }
+
+    /// #1259: Records a missed evidence deadline. Callable by anyone (keeper-style)
+    /// once the response deadline has passed without a response.
+    pub fn expire_evidence_request(env: Env, escrow_id: u32) {
+        let key = DataKey3::EvidenceRequest(escrow_id);
+        let mut request: EvidenceRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt6::NoOpenEvidenceRequest));
+
+        if request.response_hash.is_some() || request.expired {
+            panic_with_error!(&env, EscrowErrorExt6::NoOpenEvidenceRequest);
+        }
+
+        if env.ledger().timestamp() <= request.response_deadline {
+            panic_with_error!(&env, EscrowErrorExt6::EvidenceResponseDeadlineNotPassed);
+        }
+
+        request.expired = true;
+
+        env.storage().persistent().set(&key, &request);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_evidence_request_expired(
+            &env,
+            escrow_id,
+            request.request_id,
+            request.requested_party,
+        );
+    }
+
+    /// #1259: Latest evidence request for an escrow, including whether it was
+    /// answered (`response_hash`) or missed its deadline (`expired`).
+    pub fn get_evidence_request(env: Env, escrow_id: u32) -> Option<EvidenceRequest> {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::EvidenceRequest(escrow_id))
     }
 
     /// Buyer pre-approves renewal cycles for a specific escrow chain.
@@ -11470,6 +11684,8 @@ mod test_funding_features;
 
 #[cfg(test)]
 mod test_veto_override_window;
+#[cfg(test)]
+mod test_evidence_request;
 
 #[cfg(test)]
 mod test_conditional_release;
