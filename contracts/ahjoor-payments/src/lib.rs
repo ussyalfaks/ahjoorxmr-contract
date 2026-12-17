@@ -1280,6 +1280,10 @@ pub enum DataKey2 {
     PaymentPlan(u32),
     /// Persistent: customer-purchased gift card keyed by its code hash
     GiftCard(BytesN<32>),
+    /// Persistent: fundraising campaign keyed by its campaign ID
+    Campaign(BytesN<32>),
+    /// Persistent: a backer's outstanding pledge to a campaign
+    CampaignPledge(BytesN<32>, Address),
 }
 
 /// Customer-purchased gift card for a merchant, redeemable by its holder.
@@ -1298,6 +1302,25 @@ pub struct GiftCard {
     pub balance: i128,
     /// Ledger timestamp after which redemption stops and the purchaser may reclaim.
     pub expiry: u64,
+}
+
+/// Merchant fundraising campaign. Pledges are held by the contract until the
+/// merchant settles (goal reached) or backers reclaim (goal missed after deadline).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Campaign {
+    /// Merchant that created the campaign and may settle it.
+    pub merchant: Address,
+    /// Token pledged to and paid out by the campaign.
+    pub token: Address,
+    /// Amount that must be pledged for the merchant to settle.
+    pub goal: i128,
+    /// Ledger timestamp after which pledges are closed.
+    pub deadline: u64,
+    /// Total currently pledged and held by the contract.
+    pub raised: i128,
+    /// Set once the merchant has settled; blocks further pledges and reclaims.
+    pub settled: bool,
 }
 
 /// Overflow DataKey3 — split from DataKey2 (50-variant limit).
@@ -4873,6 +4896,187 @@ impl AhjoorPaymentsContract {
             .persistent()
             .get(&DataKey4::GiftCard(code_hash))
             .expect("Gift card not found")
+    }
+
+    /// Merchant opens a fundraising campaign identified by `campaign_id`, raising
+    /// `goal` of `token` by `deadline` (ledger timestamp).
+    pub fn create_campaign(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        campaign_id: BytesN<32>,
+        goal: i128,
+        deadline: u64,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if goal <= 0 {
+            panic!("Campaign goal must be positive");
+        }
+        if deadline <= env.ledger().timestamp() {
+            panic!("Campaign deadline must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Campaign with this id already exists");
+        }
+
+        let campaign = Campaign {
+            merchant: merchant.clone(),
+            token: token.clone(),
+            goal,
+            deadline,
+            raised: 0,
+            settled: false,
+        };
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_created(&env, campaign_id, merchant, token, goal, deadline);
+    }
+
+    /// Backer pledges `amount` to a campaign before its deadline. Funds are held
+    /// by the contract until the merchant settles or the backer reclaims.
+    pub fn pledge_campaign(env: Env, backer: Address, campaign_id: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        if amount <= 0 {
+            panic!("Pledge amount must be positive");
+        }
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if env.ledger().timestamp() > campaign.deadline {
+            panic!("Campaign deadline has passed");
+        }
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&backer, &env.current_contract_address(), &amount);
+
+        campaign.raised += amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let pledged: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&pledge_key, &(pledged + amount));
+        env.storage()
+            .persistent()
+            .extend_ttl(&pledge_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_pledged(&env, campaign_id, backer, amount, campaign.raised);
+    }
+
+    /// Merchant settles a campaign whose goal has been reached, releasing all
+    /// pledged funds to the merchant. Returns the amount paid out.
+    pub fn settle_campaign(env: Env, merchant: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.merchant != merchant {
+            panic!("Only the campaign merchant can settle it");
+        }
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if campaign.raised < campaign.goal {
+            panic!("Campaign goal has not been reached");
+        }
+
+        let amount = campaign.raised;
+        campaign.settled = true;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &merchant, &amount);
+
+        events::emit_campaign_settled(&env, campaign_id, merchant, amount);
+        amount
+    }
+
+    /// Backer reclaims their full pledge after the deadline, if the campaign's
+    /// goal was missed. Returns the amount refunded.
+    pub fn reclaim_campaign_pledge(env: Env, backer: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if env.ledger().timestamp() <= campaign.deadline {
+            panic!("Campaign has not ended");
+        }
+        if campaign.raised >= campaign.goal {
+            panic!("Campaign goal was reached; pledges cannot be reclaimed");
+        }
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let amount: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        if amount <= 0 {
+            panic!("No pledge to reclaim");
+        }
+
+        env.storage().persistent().remove(&pledge_key);
+        campaign.raised -= amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &backer, &amount);
+
+        events::emit_campaign_pledge_reclaimed(&env, campaign_id, backer, amount);
+        amount
+    }
+
+    /// Get campaign details by campaign ID.
+    pub fn get_campaign(env: Env, campaign_id: BytesN<32>) -> Campaign {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::Campaign(campaign_id))
+            .expect("Campaign not found")
+    }
+
+    /// Get a backer's outstanding pledge to a campaign (0 if none).
+    pub fn get_campaign_pledge(env: Env, campaign_id: BytesN<32>, backer: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::CampaignPledge(campaign_id, backer))
+            .unwrap_or(0)
     }
 
     /// Create a payment with an optional voucher code hash for discount.
@@ -13876,6 +14080,8 @@ mod test_notification_keys;
 #[cfg(test)]
 mod test_external_id_multisig_voucher;
 mod test_gift_card;
+#[cfg(test)]
+mod test_campaign;
 
 #[cfg(test)]
 mod test_merchant_ban;
