@@ -417,6 +417,20 @@ pub enum EscrowErrorExt5 {
     OnlyArbiterCanResolveMultiAssetDispute = 48,
 }
 
+/// #1248: payout-token swap error codes.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscrowErrorExt6 {
+    /// Only the admin may configure the swap router.
+    OnlyAdminCanSetSwapRouter = 1,
+    /// Max swap slippage must be between 0 and 10 000 bps.
+    SwapSlippageBpsOutOfRange = 2,
+    /// Only the escrow's seller may set its preferred payout token.
+    OnlySellerCanSetPayoutToken = 3,
+    /// The preferred payout token's swap pair is not allowlisted in the token whitelist.
+    PayoutTokenSwapPairNotAllowed = 4,
+}
+
 /// #977: Mutual settlement offer for a disputed escrow.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1057,6 +1071,12 @@ pub enum DataKey3 {
     MultiAssetEscrowCounter,
     /// multi_asset_escrow_id -> MultiAssetEscrow
     MultiAssetEscrow(u32),
+    /// #1248: Instance: DEX router used to swap release payouts into a seller's preferred token.
+    SwapRouter,
+    /// #1248: Instance: max slippage (bps) tolerated on a release swap. 0 (default) requires no slippage.
+    MaxSwapSlippageBps,
+    /// #1248: escrow_id -> seller's preferred payout token (absent = pay the escrow token).
+    PreferredPayoutToken(u32),
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -1320,6 +1340,27 @@ mod oracle {
     #[contractclient(name = "OracleClient")]
     pub trait OracleInterface {
         fn lastprice(env: Env, base: Address, quote: Address) -> Option<PriceData>;
+    }
+}
+
+/// #1248: DEX router. `swap` pulls `input_amount` of `input_token` from `from`
+/// (using the allowance granted to the router), reverts if the output would be
+/// below `min_output`, and sends the output to `recipient`.
+mod swap_router {
+    use soroban_sdk::{contractclient, Address, Env};
+
+    #[allow(dead_code)]
+    #[contractclient(name = "SwapRouterClient")]
+    pub trait SwapRouterInterface {
+        fn swap(
+            env: Env,
+            from: Address,
+            input_token: Address,
+            output_token: Address,
+            input_amount: i128,
+            min_output: i128,
+            recipient: Address,
+        ) -> i128;
     }
 }
 
@@ -6371,6 +6412,99 @@ impl AhjoorEscrowContract {
         }
     }
 
+    /// #1248: Admin sets the DEX router used to swap release payouts.
+    pub fn set_swap_router(env: Env, admin: Address, router: Address) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetSwapRouter);
+
+        env.storage().instance().set(&DataKey3::SwapRouter, &router);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1248: Get the configured swap router.
+    pub fn get_swap_router(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::SwapRouter)
+    }
+
+    /// #1248: Admin sets the max slippage (bps) tolerated on release swaps.
+    pub fn set_max_swap_slippage_bps(env: Env, admin: Address, max_bps: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetSwapRouter);
+        if max_bps > 10_000 {
+            panic_with_error!(&env, EscrowErrorExt6::SwapSlippageBpsOutOfRange);
+        }
+
+        env.storage().instance().set(&DataKey3::MaxSwapSlippageBps, &max_bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1248: Get the max swap slippage in bps (0 when unset).
+    pub fn get_max_swap_slippage_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxSwapSlippageBps)
+            .unwrap_or(0)
+    }
+
+    /// #1248: Seller sets the token their release payout is swapped into.
+    /// Passing the escrow's own token clears the preference. Non-default tokens
+    /// must pass the whitelist and have their swap pair allowlisted.
+    pub fn set_preferred_payout_token(env: Env, seller: Address, escrow_id: u32, token: Address) {
+        Self::require_not_paused(&env);
+        seller.require_auth();
+
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+        if seller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt6::OnlySellerCanSetPayoutToken);
+        }
+        if !Self::is_open_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowError::EscrowIsNotActive);
+        }
+
+        let key = DataKey3::PreferredPayoutToken(escrow_id);
+        if token == escrow.token {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::require_token_allowed(&env, &token);
+            let swap_pair_allowed = env
+                .storage()
+                .instance()
+                .get::<DataKey, Address>(&DataKey::TokenWhitelistContract)
+                .map(|wl| {
+                    TokenWhitelistClient::new(&env, &wl)
+                        .is_swap_pair_allowed(&escrow.token, &token)
+                })
+                .unwrap_or(false);
+            if !swap_pair_allowed {
+                panic_with_error!(&env, EscrowErrorExt6::PayoutTokenSwapPairNotAllowed);
+            }
+
+            env.storage().persistent().set(&key, &token);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+
+        events::emit_preferred_payout_token_set(&env, escrow_id, seller, token);
+    }
+
+    /// #1248: Get the seller's preferred payout token for an escrow, if any.
+    pub fn get_preferred_payout_token(env: Env, escrow_id: u32) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::PreferredPayoutToken(escrow_id))
+    }
+
     pub fn pause_contract(env: Env, admin: Address, reason: String) {
         Self::require_or_bootstrap_admin(&env, &admin);
 
@@ -9233,6 +9367,126 @@ impl AhjoorEscrowContract {
         }
     }
 
+    /// Panics with `err` unless `admin` is the stored contract admin.
+    fn require_stored_admin(env: &Env, admin: &Address, err: EscrowErrorExt6) {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != &stored_admin {
+            panic_with_error!(env, err);
+        }
+    }
+
+    /// #1248: Pays `amount` of `escrow.token` to `recipient`. If the seller has a
+    /// preferred payout token and a swap router is configured, the payout is swapped
+    /// under a slippage guard. Any swap failure (router revert, pair no longer
+    /// allowlisted, output below minimum) falls back to paying `escrow.token`.
+    /// Either outcome emits an event.
+    fn pay_seller_share(env: &Env, escrow: &Escrow, escrow_id: u32, recipient: &Address, amount: i128) {
+        let escrow_token = token::Client::new(env, &escrow.token);
+        let this = env.current_contract_address();
+
+        let preferred: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::PreferredPayoutToken(escrow_id));
+        let router: Option<Address> = env.storage().instance().get(&DataKey3::SwapRouter);
+        let (output_token, router) = match (preferred, router) {
+            (Some(output_token), Some(router)) => (output_token, router),
+            _ => {
+                escrow_token.transfer(&this, recipient, &amount);
+                return;
+            }
+        };
+
+        // Swap-pair allowlist is re-checked at release time, since it may have changed
+        // since the seller set the preference. A pair cap tightens the global cap (as in payments).
+        let mut max_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey3::MaxSwapSlippageBps)
+            .unwrap_or(0);
+        let pair_allowed = match env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::TokenWhitelistContract)
+        {
+            Some(wl_addr) => {
+                let wl = TokenWhitelistClient::new(env, &wl_addr);
+                if wl.is_swap_pair_allowed(&escrow.token, &output_token) {
+                    if let Some(pair_max) = wl.get_swap_pair_max_slippage(&escrow.token, &output_token) {
+                        if pair_max < max_bps {
+                            max_bps = pair_max;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !pair_allowed {
+            Self::fall_back_payout(env, escrow, escrow_id, recipient, amount, "SwapPairNotAllowed");
+            return;
+        }
+
+        let min_output = amount * (10_000 - max_bps as i128) / 10_000;
+        // Allowance lets the router pull exactly `amount`; it is cleared on fallback.
+        let expiry = env.ledger().sequence() + 1;
+        escrow_token.approve(&this, &router, &amount, &expiry);
+
+        let router_client = swap_router::SwapRouterClient::new(env, &router);
+        match router_client.try_swap(&this, &escrow.token, &output_token, &amount, &min_output, recipient) {
+            Ok(Ok(output_amount)) => {
+                // The router is trusted to enforce `min_output`; a violation means it is
+                // misbehaving and has already paid out, so abort the whole release.
+                if output_amount < min_output {
+                    panic!("Swap output below minimum");
+                }
+                events::emit_payout_swapped(
+                    env,
+                    escrow_id,
+                    recipient.clone(),
+                    escrow.token.clone(),
+                    output_token,
+                    amount,
+                    output_amount,
+                );
+            }
+            _ => {
+                escrow_token.approve(&this, &router, &0, &expiry);
+                Self::fall_back_payout(env, escrow, escrow_id, recipient, amount, "SwapFailed");
+            }
+        }
+    }
+
+    /// #1248: Pays the original escrow token and emits a fallback event with `reason`.
+    fn fall_back_payout(
+        env: &Env,
+        escrow: &Escrow,
+        escrow_id: u32,
+        recipient: &Address,
+        amount: i128,
+        reason: &str,
+    ) {
+        token::Client::new(env, &escrow.token).transfer(
+            &env.current_contract_address(),
+            recipient,
+            &amount,
+        );
+        events::emit_payout_swap_fallback(
+            env,
+            escrow_id,
+            recipient.clone(),
+            escrow.token.clone(),
+            amount,
+            Symbol::new(env, reason),
+        );
+    }
+
     fn require_unlocked(env: &Env, escrow: &Escrow) {
         if let Some(lock_until) = escrow.extensions.min_lock_until {
             if env.ledger().timestamp() < lock_until {
@@ -9296,7 +9550,7 @@ impl AhjoorEscrowContract {
         if escrow.sellers.len() <= 1 {
             // Pay current receipt holder if present, otherwise seller
             let recipient = Self::get_receipt_holder(env, escrow_id).unwrap_or(escrow.seller.clone());
-            client.transfer(&env.current_contract_address(), &recipient, &total);
+            Self::pay_seller_share(env, escrow, escrow_id, &recipient, total);
             events::emit_escrow_released(env, escrow_id, recipient.clone(), total);
             return;
         }
@@ -9332,7 +9586,8 @@ impl AhjoorEscrowContract {
                 .get::<_, Address>(&DataKey2::SellerShareDelegate(escrow_id, first_addr.clone()))
                 .unwrap_or(first_addr.clone());
             
-            client.transfer(&env.current_contract_address(), &recipient, &first_share);
+            // #1248: the primary seller's share is the one eligible for a preferred-token swap.
+            Self::pay_seller_share(env, escrow, escrow_id, &recipient, first_share);
             distributions.push_back((recipient, first_share));
         }
         
@@ -11635,6 +11890,9 @@ mod test_dispute_timeout;
 
 #[cfg(test)]
 mod test_token_whitelist;
+
+#[cfg(test)]
+mod test_payout_swap;
 
 #[cfg(test)]
 mod test_cooling_off;
