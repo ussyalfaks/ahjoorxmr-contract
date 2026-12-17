@@ -453,6 +453,26 @@ pub enum DataKey3 {
     RefundPreferredToken(u32),
     /// #1170: What a processed refund actually paid the customer.
     RefundPayout(u32),
+    /// Shipping amount charged on a payment, recorded by its merchant.
+    PaymentShippingAmount(u32),
+    /// Merchant policy: shipping on its payments is non-refundable.
+    ShippingNonRefundable(Address),
+}
+
+/// Quote for refunding part of a payment, with merchant-withheld shipping excluded.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundQuote {
+    /// Amount the customer asked to refund.
+    pub requested_amount: i128,
+    /// Shipping amount recorded on the payment (0 if none).
+    pub shipping_amount: i128,
+    /// Shipping withheld from refunds by the merchant policy (0 if refundable).
+    pub shipping_excluded: i128,
+    /// Maximum still refundable: payment amount minus excluded shipping and prior refunds.
+    pub refundable_remaining: i128,
+    /// Amount a refund request for `requested_amount` would be capped to.
+    pub quoted_amount: i128,
 }
 
 /// #1170: Record of what a processed refund actually paid the customer.
@@ -1164,8 +1184,16 @@ impl AhjoorRefundContract {
             }
         }
 
-        if effective_amount + already_refunded > payment.amount {
-            panic!("ExceedsRefundableAmount");
+        // Shipping the merchant policy withholds is never refundable: cap the
+        // refund at the ceiling that excludes it (no-op when nothing is excluded).
+        let shipping_excluded = Self::shipping_excluded(&env, &merchant, payment_id);
+        let refundable_ceiling = payment.amount - shipping_excluded;
+        if effective_amount + already_refunded > refundable_ceiling {
+            let remaining = refundable_ceiling - already_refunded;
+            if shipping_excluded == 0 || remaining <= 0 {
+                panic!("ExceedsRefundableAmount");
+            }
+            effective_amount = remaining;
         }
         let policy = Self::refund_policy_for(&env, &merchant);
         Self::enforce_refund_policy(
@@ -4130,7 +4158,8 @@ impl AhjoorRefundContract {
         Self::paginate(&env, &DataKey::MerchantRefunds(merchant), limit, offset)
     }
 
-    /// Get the remaining refundable amount for a payment.
+    /// Get the remaining refundable amount for a payment (excluding any shipping
+    /// the merchant policy marks non-refundable).
     pub fn get_refundable_remaining(env: Env, payment_id: u32) -> i128 {
         let payment_contract_addr: Address = env
             .storage()
@@ -4148,7 +4177,137 @@ impl AhjoorRefundContract {
             .persistent()
             .get(&DataKey::RefundedAmount(payment_id))
             .unwrap_or(0);
-        payment.amount - already_refunded
+        let shipping_excluded = Self::shipping_excluded(&env, &payment.merchant, payment_id);
+        payment.amount - shipping_excluded - already_refunded
+    }
+
+    /// Records the shipping amount charged on `payment_id`. Only the payment's
+    /// merchant may set it; `0` clears it. Must not exceed the payment amount.
+    pub fn set_payment_shipping_amount(
+        env: Env,
+        merchant: Address,
+        payment_id: u32,
+        shipping_amount: i128,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let payment = payment_client
+            .try_get_payment(&payment_id)
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"))
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"));
+        if payment.merchant != merchant {
+            panic!("Only the payment's merchant can set shipping");
+        }
+        if shipping_amount < 0 || shipping_amount > payment.amount {
+            panic!("Shipping amount must be between 0 and the payment amount");
+        }
+
+        let key = DataKey3::PaymentShippingAmount(payment_id);
+        if shipping_amount == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &shipping_amount);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
+        events::emit_payment_shipping_set(&env, payment_id, merchant, shipping_amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Shipping amount recorded for `payment_id` (0 if none).
+    pub fn get_payment_shipping_amount(env: Env, payment_id: u32) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::PaymentShippingAmount(payment_id))
+            .unwrap_or(0)
+    }
+
+    /// Merchant policy: when `non_refundable` is true, the recorded shipping on
+    /// the merchant's payments is withheld from every refund.
+    pub fn set_shipping_non_refundable(env: Env, merchant: Address, non_refundable: bool) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey3::ShippingNonRefundable(merchant.clone());
+        if non_refundable {
+            env.storage().persistent().set(&key, &true);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+
+        events::emit_shipping_non_refundable_set(&env, merchant, non_refundable);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Whether the merchant withholds shipping from refunds (default false).
+    pub fn get_shipping_non_refundable(env: Env, merchant: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::ShippingNonRefundable(merchant))
+            .unwrap_or(false)
+    }
+
+    /// Quotes a refund of `amount` on `payment_id`, showing the shipping the
+    /// merchant policy excludes and the amount a request would actually be capped to.
+    /// Tier limits are enforced separately at request time and are not reflected here.
+    pub fn quote_refund(env: Env, payment_id: u32, amount: i128) -> RefundQuote {
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let payment = payment_client
+            .try_get_payment(&payment_id)
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"))
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"));
+        let already_refunded: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RefundedAmount(payment_id))
+            .unwrap_or(0);
+
+        let shipping_amount = Self::get_payment_shipping_amount(env.clone(), payment_id);
+        let shipping_excluded = Self::shipping_excluded(&env, &payment.merchant, payment_id);
+        let refundable_remaining = (payment.amount - shipping_excluded - already_refunded).max(0);
+        RefundQuote {
+            requested_amount: amount,
+            shipping_amount,
+            shipping_excluded,
+            refundable_remaining,
+            quoted_amount: amount.min(refundable_remaining),
+        }
+    }
+
+    /// Shipping withheld from refunds on `payment_id`: the recorded shipping when
+    /// the merchant marks shipping non-refundable, otherwise 0.
+    fn shipping_excluded(env: &Env, merchant: &Address, payment_id: u32) -> i128 {
+        if !Self::get_shipping_non_refundable(env.clone(), merchant.clone()) {
+            return 0;
+        }
+        Self::get_payment_shipping_amount(env.clone(), payment_id)
     }
 
     /// Get all refund IDs for a given payment ID.
@@ -8592,6 +8751,9 @@ mod test_appeal;
 
 #[cfg(test)]
 mod test_restocking_fee;
+
+#[cfg(test)]
+mod test_shipping_refund;
 
 #[cfg(test)]
 mod test_recall;

@@ -1338,6 +1338,45 @@ pub fn emit_restocking_fee_set(e: &Env, merchant: Address, reason_code: Option<u
     .publish(e);
 }
 
+/// Event: Merchant recorded the shipping amount charged on a payment
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PaymentShippingSet {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub shipping_amount: i128,
+}
+
+pub fn emit_payment_shipping_set(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    shipping_amount: i128,
+) {
+    PaymentShippingSet {
+        payment_id,
+        merchant,
+        shipping_amount,
+    }
+    .publish(e);
+}
+
+/// Event: Merchant set whether shipping on its payments is non-refundable
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ShippingNonRefundableSet {
+    pub merchant: Address,
+    pub non_refundable: bool,
+}
+
+pub fn emit_shipping_non_refundable_set(e: &Env, merchant: Address, non_refundable: bool) {
+    ShippingNonRefundableSet {
+        merchant,
+        non_refundable,
+    }
+    .publish(e);
+}
+
 /// Event: Restocking fee deducted from an approved refund
 #[contractevent]
 #[derive(Clone, Debug)]
