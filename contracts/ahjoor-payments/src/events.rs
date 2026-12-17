@@ -307,6 +307,17 @@ pub struct SubscriptionPlanChanged {
     pub prorated_credit: i128,
 }
 
+/// Event: Merchant scheduled a subscription plan price change, effective after the notice period (#1265)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PlanPriceChangeScheduled {
+    pub plan_id: u32,
+    pub merchant: Address,
+    pub old_amount: i128,
+    pub new_amount: i128,
+    pub effective_at: u64,
+}
+
 /// Event: Merchant settlement batch processed.
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -730,6 +741,24 @@ pub fn emit_subscription_plan_changed(
         old_plan,
         new_plan,
         prorated_credit,
+    }
+    .publish(e);
+}
+
+pub fn emit_plan_price_change_scheduled(
+    e: &Env,
+    plan_id: u32,
+    merchant: Address,
+    old_amount: i128,
+    new_amount: i128,
+    effective_at: u64,
+) {
+    PlanPriceChangeScheduled {
+        plan_id,
+        merchant,
+        old_amount,
+        new_amount,
+        effective_at,
     }
     .publish(e);
 }

@@ -124,6 +124,8 @@ const DEFAULT_KEY_OVERLAP_WINDOW_SECONDS: u64 = 30 * 24 * 3600;
 const DEFAULT_EVIDENCE_WINDOW_LEDGERS: u32 = 120_960;
 /// #981: default payout address change delay (~24h at 5s ledgers).
 const DEFAULT_PAYOUT_CHANGE_DELAY_LEDGERS: u32 = 17_280;
+/// #1265: default notice period before a subscription plan price change applies: 7 days.
+const DEFAULT_PRICE_CHANGE_NOTICE_SECONDS: u64 = 7 * 24 * 3600;
 /// Maximum evidence submissions per party (#308)
 const MAX_EVIDENCE_SUBMISSIONS: u32 = 5;
 /// Default cooling-off period: 0 ledgers (disabled by default) (#309)
@@ -1429,6 +1431,23 @@ pub enum DataKey4 {
     SubscriptionPrepay(u32),
     /// Persistent: merchant-configured prepay discount in bps (merchant → u32)
     PrepayDiscountBps(Address),
+    /// #1265: Persistent: scheduled plan price change awaiting its notice period (plan_id → PlanPriceChange)
+    PendingPlanPriceChange(u32),
+    /// #1265: Persistent: most recently applied plan price change (plan_id → PlanPriceChange)
+    AppliedPlanPriceChange(u32),
+    /// #1265: Instance: notice period in seconds before a plan price change takes effect
+    PriceChangeNoticeSeconds,
+}
+
+/// #1265: a subscription plan price change. Used both as the pending (scheduled)
+/// record and as the applied record once `effective_at` has passed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPriceChange {
+    /// Plan amount that takes effect at `effective_at`
+    pub amount: i128,
+    /// Ledger timestamp from which the new amount is charged
+    pub effective_at: u64,
 }
 
 /// Prepaid balance held by the contract for a subscription (prepay feature).
@@ -6930,6 +6949,21 @@ impl AhjoorPaymentsContract {
         }
         let trial_just_ended = sub.charges_count == 0 && sub.trial_ends_at > 0;
 
+        // #1265: a plan price change that became effective after this subscriber's last
+        // charge is adopted on this charge.
+        if let Some(plan_id) = sub.plan_id {
+            Self::sync_plan_price_change(&env, plan_id);
+            let applied: Option<PlanPriceChange> = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::AppliedPlanPriceChange(plan_id));
+            if let Some(applied) = applied {
+                if sub.last_charged_at < applied.effective_at {
+                    sub.amount = applied.amount;
+                }
+            }
+        }
+
         let client = token::Client::new(&env, &sub.token);
         let mut charge_amount = sub.amount;
         if let Some(released) = Self::release_prepaid_period(&env, subscription_id) {
@@ -7465,6 +7499,67 @@ impl AhjoorPaymentsContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    /// #1265: Admin sets the notice period (seconds) a plan price change must wait before applying.
+    pub fn set_price_change_notice_seconds(env: Env, admin: Address, seconds: u64) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey4::PriceChangeNoticeSeconds, &seconds);
+    }
+
+    /// #1265: Notice period (seconds) before a plan price change applies.
+    pub fn get_price_change_notice_seconds(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey4::PriceChangeNoticeSeconds)
+            .unwrap_or(DEFAULT_PRICE_CHANGE_NOTICE_SECONDS)
+    }
+
+    /// #1265: Plan merchant schedules a new price for a plan. Existing subscribers on the
+    /// plan move to it on their first charge after the notice period; until then they
+    /// may cancel without penalty.
+    pub fn schedule_plan_price_change(env: Env, merchant: Address, plan_id: u32, new_amount: i128) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if new_amount <= 0 {
+            panic!("Plan amount must be positive");
+        }
+        let plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::SubscriptionPlan(plan_id))
+            .expect("Subscription plan not found");
+        if plan.merchant != merchant {
+            panic!("Plan merchant mismatch");
+        }
+
+        let effective_at =
+            env.ledger().timestamp() + Self::get_price_change_notice_seconds(env.clone());
+        let key = DataKey4::PendingPlanPriceChange(plan_id);
+        env.storage().persistent().set(
+            &key,
+            &PlanPriceChange {
+                amount: new_amount,
+                effective_at,
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_plan_price_change_scheduled(
+            &env,
+            plan_id,
+            merchant,
+            plan.amount,
+            new_amount,
+            effective_at,
+        );
+    }
+
     /// Read a subscription billing plan by ID.
     pub fn get_subscription_plan(env: Env, plan_id: u32) -> SubscriptionPlan {
         let plan: SubscriptionPlan = env
@@ -7498,6 +7593,7 @@ impl AhjoorPaymentsContract {
             panic_with_error!(&env, Error::SubscriptionPaused);
         }
 
+        Self::sync_plan_price_change(&env, new_plan_id);
         let new_plan: SubscriptionPlan = env
             .storage()
             .persistent()
@@ -8118,6 +8214,42 @@ impl AhjoorPaymentsContract {
 
     fn seconds_to_ledgers(seconds: u64) -> u64 {
         (seconds + LEDGER_CLOSE_TIME_SECONDS - 1) / LEDGER_CLOSE_TIME_SECONDS
+    }
+
+    /// #1265: Moves a scheduled plan price change into effect once its notice period has
+    /// elapsed: updates the plan amount and records the applied change.
+    fn sync_plan_price_change(env: &Env, plan_id: u32) {
+        let pending_key = DataKey4::PendingPlanPriceChange(plan_id);
+        let pending: Option<PlanPriceChange> = env.storage().persistent().get(&pending_key);
+        let Some(pending) = pending else {
+            return;
+        };
+        if env.ledger().timestamp() < pending.effective_at {
+            return;
+        }
+
+        let plan_key = DataKey3::SubscriptionPlan(plan_id);
+        let mut plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&plan_key)
+            .expect("Subscription plan not found");
+        plan.amount = pending.amount;
+        env.storage().persistent().set(&plan_key, &plan);
+        env.storage().persistent().extend_ttl(
+            &plan_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let applied_key = DataKey4::AppliedPlanPriceChange(plan_id);
+        env.storage().persistent().set(&applied_key, &pending);
+        env.storage().persistent().extend_ttl(
+            &applied_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        env.storage().persistent().remove(&pending_key);
     }
 
     /// #982: Validates token is globally allowed and accepted by the merchant.
@@ -14015,3 +14147,5 @@ mod test_subscription_seats;
 #[cfg(test)]
 mod test_payment_request_tip_split;
 mod test_subscription_prepay;
+#[cfg(test)]
+mod test_plan_price_change;
