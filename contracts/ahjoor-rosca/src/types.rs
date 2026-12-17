@@ -138,6 +138,29 @@ pub struct MemberStatus {
     pub claimable_rewards: i128,
 }
 
+/// A member's cumulative cash position across all cycles, in the group's
+/// base token. Returned by `get_member_net_position`.
+///
+/// `net = received + bonuses - contributed - penalties`. Outstanding loan
+/// principal is reported separately and is not part of `net`: a disbursed
+/// loan adds cash and an equal liability, and repayment removes both. The
+/// member's token balance change therefore equals `net + outstanding_loans`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberNetPosition {
+    /// Lifetime base-token contributions.
+    pub contributed: i128,
+    /// Sum of payouts credited to the member (member payout history).
+    pub received: i128,
+    /// Penalties charged and not waived.
+    pub penalties: i128,
+    /// Member reward claims plus streak bonuses claimed.
+    pub bonuses: i128,
+    /// Principal still owed on the member's emergency loan.
+    pub outstanding_loans: i128,
+    pub net: i128,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[contracttype]
 pub enum ProposalType {
