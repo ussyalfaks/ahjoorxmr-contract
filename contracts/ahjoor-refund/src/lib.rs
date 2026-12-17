@@ -453,6 +453,32 @@ pub enum DataKey3 {
     RefundPreferredToken(u32),
     /// #1170: What a processed refund actually paid the customer.
     RefundPayout(u32),
+    /// Shipping amount charged on a payment, recorded by its merchant.
+    PaymentShippingAmount(u32),
+    /// Merchant policy: shipping on its payments is non-refundable.
+    ShippingNonRefundable(Address),
+    /// #1277: Customer evidence items a merchant requires before approving a
+    /// refund with the given reason code: (merchant, reason_code) → count.
+    /// Absent = no evidence required.
+    EvidenceRequirement(Address, u32),
+    /// #1277: Evidence hashes the customer submitted for a refund.
+    CustomerEvidence(u32),
+}
+
+/// Quote for refunding part of a payment, with merchant-withheld shipping excluded.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundQuote {
+    /// Amount the customer asked to refund.
+    pub requested_amount: i128,
+    /// Shipping amount recorded on the payment (0 if none).
+    pub shipping_amount: i128,
+    /// Shipping withheld from refunds by the merchant policy (0 if refundable).
+    pub shipping_excluded: i128,
+    /// Maximum still refundable: payment amount minus excluded shipping and prior refunds.
+    pub refundable_remaining: i128,
+    /// Amount a refund request for `requested_amount` would be capped to.
+    pub quoted_amount: i128,
 }
 
 /// #1170: Record of what a processed refund actually paid the customer.
@@ -606,6 +632,10 @@ pub struct InvoiceProof {
 
 /// Highest valid refund reason code (codes are 0-4).
 const MAX_REASON_CODE: u32 = 4;
+
+/// #1277: Upper bound on evidence items a merchant can require per reason code,
+/// and on the items a customer can attach to one refund.
+const MAX_EVIDENCE_ITEMS: u32 = 10;
 
 /// Default cap on merchant restocking fees: 2_000 bps = 20%.
 const DEFAULT_MAX_RESTOCKING_FEE_BPS: u32 = 2_000;
@@ -1164,8 +1194,16 @@ impl AhjoorRefundContract {
             }
         }
 
-        if effective_amount + already_refunded > payment.amount {
-            panic!("ExceedsRefundableAmount");
+        // Shipping the merchant policy withholds is never refundable: cap the
+        // refund at the ceiling that excludes it (no-op when nothing is excluded).
+        let shipping_excluded = Self::shipping_excluded(&env, &merchant, payment_id);
+        let refundable_ceiling = payment.amount - shipping_excluded;
+        if effective_amount + already_refunded > refundable_ceiling {
+            let remaining = refundable_ceiling - already_refunded;
+            if shipping_excluded == 0 || remaining <= 0 {
+                panic!("ExceedsRefundableAmount");
+            }
+            effective_amount = remaining;
         }
         let policy = Self::refund_policy_for(&env, &merchant);
         Self::enforce_refund_policy(
@@ -1254,10 +1292,14 @@ impl AhjoorRefundContract {
             false
         };
 
-        let is_auto_approved = is_whitelisted
-            || is_reason_rule_auto_approved
-            || is_threshold_auto_approved
-            || is_fast_lane_auto_approved;
+        // #1277: No evidence can exist yet at request time, so a reason code that
+        // requires evidence is never auto-approved here; it goes to review.
+        let evidence_required = Self::required_evidence_count(&env, &merchant, reason_code) > 0;
+        let is_auto_approved = !evidence_required
+            && (is_whitelisted
+                || is_reason_rule_auto_approved
+                || is_threshold_auto_approved
+                || is_fast_lane_auto_approved);
 
         let initial_status = if is_auto_approved {
             RefundStatus::Approved
@@ -1265,7 +1307,9 @@ impl AhjoorRefundContract {
             RefundStatus::Requested
         };
 
-        let auto_source = if is_whitelisted {
+        let auto_source = if evidence_required {
+            None
+        } else if is_whitelisted {
             Some(String::from_str(&env, "whitelist"))
         } else if is_reason_rule_auto_approved {
             Some(String::from_str(&env, "reason_rule"))
@@ -1457,7 +1501,7 @@ impl AhjoorRefundContract {
             );
         }
 
-        if is_reason_rule_auto_approved {
+        if is_reason_rule_auto_approved && !evidence_required {
             events::emit_refund_auto_approved_by_reason_rule(
                 &env,
                 refund_id,
@@ -1542,6 +1586,8 @@ impl AhjoorRefundContract {
             refund.status = RefundStatus::EvidencePeriodExpired;
             events::emit_evidence_period_expired(&env, refund_id, refund.merchant.clone());
         }
+
+        Self::ensure_required_evidence(&env, &refund);
 
         refund.status = RefundStatus::Approved;
         refund.approved_at = Some(env.ledger().timestamp());
@@ -1933,6 +1979,8 @@ impl AhjoorRefundContract {
             panic!("Refund is not in a state that can be approved as voucher");
         }
 
+        Self::ensure_required_evidence(&env, &refund);
+
         if credit_amount <= 0 {
             panic!("credit_amount must be positive");
         }
@@ -2201,6 +2249,8 @@ impl AhjoorRefundContract {
         if refund.status != RefundStatus::Requested {
             panic!("Refund has already been acted on");
         }
+
+        Self::ensure_required_evidence(&env, &refund);
 
         let dispute_window: u64 = env
             .storage()
@@ -3316,6 +3366,131 @@ impl AhjoorRefundContract {
             .get(&DataKey2::ReasonAutoApprove(merchant.clone(), reason_code))
     }
 
+    /// #1277: Merchant sets how many customer evidence items must be submitted
+    /// before a refund with `reason_code` can be approved. `count = 0` removes
+    /// the requirement.
+    pub fn set_required_evidence(env: Env, merchant: Address, reason_code: u32, count: u32) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if reason_code > MAX_REASON_CODE {
+            panic!("Invalid reason code: must be 0-4");
+        }
+        if count > MAX_EVIDENCE_ITEMS {
+            panic!("Required evidence count exceeds maximum");
+        }
+
+        let key = DataKey3::EvidenceRequirement(merchant.clone(), reason_code);
+        if count == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &count);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
+        events::emit_required_evidence_set(&env, merchant, reason_code, count);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1277: Returns the merchant's evidence requirements as reason code → count.
+    /// Reason codes with no requirement are omitted.
+    pub fn get_required_evidence(env: Env, merchant: Address) -> Map<u32, u32> {
+        let mut requirements = Map::new(&env);
+        for reason_code in 0..=MAX_REASON_CODE {
+            let count = Self::required_evidence_count(&env, &merchant, reason_code);
+            if count > 0 {
+                requirements.set(reason_code, count);
+            }
+        }
+        requirements
+    }
+
+    /// #1277: Customer submits evidence hashes for their own pending refund.
+    /// Replaces any earlier submission. Required evidence must be present
+    /// before the refund can be approved.
+    pub fn submit_customer_evidence(
+        env: Env,
+        customer: Address,
+        refund_id: u32,
+        evidence_hashes: Vec<BytesN<32>>,
+    ) {
+        Self::require_not_paused(&env);
+        customer.require_auth();
+
+        let refund: Refund = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Refund(refund_id))
+            .expect("Refund not found");
+        if refund.customer != customer {
+            panic!("Only the refund customer can submit evidence");
+        }
+        if refund.status != RefundStatus::Requested
+            && refund.status != RefundStatus::EvidenceSubmitted
+        {
+            panic!("Customer evidence can only be submitted for pending refunds");
+        }
+        if evidence_hashes.len() > MAX_EVIDENCE_ITEMS {
+            panic!("Too many evidence items");
+        }
+
+        let count = evidence_hashes.len();
+        let key = DataKey3::CustomerEvidence(refund_id);
+        env.storage().persistent().set(&key, &evidence_hashes);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_customer_evidence_submitted(&env, refund_id, customer, count);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1277: Returns the evidence hashes the customer submitted for a refund.
+    pub fn get_customer_evidence(env: Env, refund_id: u32) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::CustomerEvidence(refund_id))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    fn required_evidence_count(env: &Env, merchant: &Address, reason_code: u32) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::EvidenceRequirement(merchant.clone(), reason_code))
+            .unwrap_or(0)
+    }
+
+    /// #1277: True when the customer has submitted at least as many evidence
+    /// items as the merchant requires for the refund's reason code.
+    fn required_evidence_met(env: &Env, refund: &Refund) -> bool {
+        let required = Self::required_evidence_count(env, &refund.merchant, refund.reason_code);
+        let provided: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::CustomerEvidence(refund.id))
+            .unwrap_or(Vec::new(env));
+        provided.len() >= required
+    }
+
+    /// #1277: Panics until the customer has submitted the evidence the merchant requires.
+    fn ensure_required_evidence(env: &Env, refund: &Refund) {
+        if !Self::required_evidence_met(env, refund) {
+            panic!("InsufficientEvidence: customer has not submitted the required evidence");
+        }
+    }
+
     /// True when the buyer's fraud score is below the global auto-approve cap.
     fn is_below_auto_approve_fraud_cap(env: &Env, buyer: &Address) -> bool {
         let fraud_cap: u32 = env
@@ -4130,7 +4305,8 @@ impl AhjoorRefundContract {
         Self::paginate(&env, &DataKey::MerchantRefunds(merchant), limit, offset)
     }
 
-    /// Get the remaining refundable amount for a payment.
+    /// Get the remaining refundable amount for a payment (excluding any shipping
+    /// the merchant policy marks non-refundable).
     pub fn get_refundable_remaining(env: Env, payment_id: u32) -> i128 {
         let payment_contract_addr: Address = env
             .storage()
@@ -4148,7 +4324,137 @@ impl AhjoorRefundContract {
             .persistent()
             .get(&DataKey::RefundedAmount(payment_id))
             .unwrap_or(0);
-        payment.amount - already_refunded
+        let shipping_excluded = Self::shipping_excluded(&env, &payment.merchant, payment_id);
+        payment.amount - shipping_excluded - already_refunded
+    }
+
+    /// Records the shipping amount charged on `payment_id`. Only the payment's
+    /// merchant may set it; `0` clears it. Must not exceed the payment amount.
+    pub fn set_payment_shipping_amount(
+        env: Env,
+        merchant: Address,
+        payment_id: u32,
+        shipping_amount: i128,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let payment = payment_client
+            .try_get_payment(&payment_id)
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"))
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"));
+        if payment.merchant != merchant {
+            panic!("Only the payment's merchant can set shipping");
+        }
+        if shipping_amount < 0 || shipping_amount > payment.amount {
+            panic!("Shipping amount must be between 0 and the payment amount");
+        }
+
+        let key = DataKey3::PaymentShippingAmount(payment_id);
+        if shipping_amount == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &shipping_amount);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
+        events::emit_payment_shipping_set(&env, payment_id, merchant, shipping_amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Shipping amount recorded for `payment_id` (0 if none).
+    pub fn get_payment_shipping_amount(env: Env, payment_id: u32) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::PaymentShippingAmount(payment_id))
+            .unwrap_or(0)
+    }
+
+    /// Merchant policy: when `non_refundable` is true, the recorded shipping on
+    /// the merchant's payments is withheld from every refund.
+    pub fn set_shipping_non_refundable(env: Env, merchant: Address, non_refundable: bool) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey3::ShippingNonRefundable(merchant.clone());
+        if non_refundable {
+            env.storage().persistent().set(&key, &true);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+
+        events::emit_shipping_non_refundable_set(&env, merchant, non_refundable);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Whether the merchant withholds shipping from refunds (default false).
+    pub fn get_shipping_non_refundable(env: Env, merchant: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::ShippingNonRefundable(merchant))
+            .unwrap_or(false)
+    }
+
+    /// Quotes a refund of `amount` on `payment_id`, showing the shipping the
+    /// merchant policy excludes and the amount a request would actually be capped to.
+    /// Tier limits are enforced separately at request time and are not reflected here.
+    pub fn quote_refund(env: Env, payment_id: u32, amount: i128) -> RefundQuote {
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let payment = payment_client
+            .try_get_payment(&payment_id)
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"))
+            .unwrap_or_else(|_| panic!("PaymentContractError: payment not found"));
+        let already_refunded: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RefundedAmount(payment_id))
+            .unwrap_or(0);
+
+        let shipping_amount = Self::get_payment_shipping_amount(env.clone(), payment_id);
+        let shipping_excluded = Self::shipping_excluded(&env, &payment.merchant, payment_id);
+        let refundable_remaining = (payment.amount - shipping_excluded - already_refunded).max(0);
+        RefundQuote {
+            requested_amount: amount,
+            shipping_amount,
+            shipping_excluded,
+            refundable_remaining,
+            quoted_amount: amount.min(refundable_remaining),
+        }
+    }
+
+    /// Shipping withheld from refunds on `payment_id`: the recorded shipping when
+    /// the merchant marks shipping non-refundable, otherwise 0.
+    fn shipping_excluded(env: &Env, merchant: &Address, payment_id: u32) -> i128 {
+        if !Self::get_shipping_non_refundable(env.clone(), merchant.clone()) {
+            return 0;
+        }
+        Self::get_payment_shipping_amount(env.clone(), payment_id)
     }
 
     /// Get all refund IDs for a given payment ID.
@@ -5784,7 +6090,11 @@ impl AhjoorRefundContract {
                 env.storage().persistent().get(&DataKey::Refund(refund_id));
 
             match maybe_refund {
-                Some(mut refund) if refund.status == RefundStatus::Requested => {
+                // #1277: refunds missing required evidence are skipped, not approved.
+                Some(mut refund)
+                    if refund.status == RefundStatus::Requested
+                        && Self::required_evidence_met(&env, &refund) =>
+                {
                     refund.status = RefundStatus::Approved;
                     refund.approved_at = Some(now);
                     Self::apply_restocking_fee(&env, &mut refund);
@@ -7871,6 +8181,8 @@ impl AhjoorRefundContract {
             panic!("MerchantDeadlineNotPassed");
         }
 
+        Self::ensure_required_evidence(&env, &refund);
+
         refund.status = RefundStatus::Approved;
         refund.approved_at = Some(env.ledger().timestamp());
         env.storage()
@@ -8563,6 +8875,9 @@ mod test_reserve_fund;
 mod test_evidence_window;
 
 #[cfg(test)]
+mod test_required_evidence;
+
+#[cfg(test)]
 mod test_escalation;
 
 #[cfg(test)]
@@ -8592,6 +8907,9 @@ mod test_appeal;
 
 #[cfg(test)]
 mod test_restocking_fee;
+
+#[cfg(test)]
+mod test_shipping_refund;
 
 #[cfg(test)]
 mod test_recall;
