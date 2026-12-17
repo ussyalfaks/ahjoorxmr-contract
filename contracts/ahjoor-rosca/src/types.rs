@@ -66,6 +66,10 @@ pub struct RoscaConfig {
     pub reserve_enabled: bool,
     /// Surcharge percentage (bps) on each contribution routed to emergency reserve (#313)
     pub reserve_contribution_bps: u32,
+    /// Admin commission in basis points, deducted from each round payout and
+    /// paid to the admin. Capped at `MAX_ADMIN_COMMISSION_BPS`. 0 = none.
+    /// Changed after creation only through a `ChangeAdminCommission` proposal.
+    pub admin_commission_bps: u32,
 }
 
 #[contracttype]
@@ -163,6 +167,9 @@ pub enum ProposalType {
     /// Change the round duration (seconds) from the next round onward.
     /// `execution_data` carries the new duration, bounded by `set_round_duration_bounds`.
     ChangeRoundDuration = 14,
+    /// Change the admin commission (bps) from the next payout onward.
+    /// `execution_data` carries the new rate, bounded by `MAX_ADMIN_COMMISSION_BPS`.
+    ChangeAdminCommission = 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1333,6 +1340,11 @@ pub enum DataKey6 {
     // ── Pause Registry ───────────────────────────────────────────────────────
     /// Address — global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+
+    // ── Admin Commission ─────────────────────────────────────────────────────
+    /// u32 — admin commission in basis points deducted from each round payout.
+    /// Absent = 0 (no commission).
+    AdminCommissionBps,
 }
 
 // ── Cross-Group Member Obligations ────────────────────────────────────────────

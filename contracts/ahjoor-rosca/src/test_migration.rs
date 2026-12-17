@@ -28,6 +28,7 @@ fn default_config(fee_recipient: &Address) -> RoscaConfig {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
     }
 }
 

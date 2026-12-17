@@ -38,6 +38,7 @@ pub use types::*;
 mod audit_trail;
 mod bans;
 mod charter;
+mod admin_commission;
 mod contribution_amount;
 mod round_duration;
 mod cycle_limit;
@@ -76,7 +77,7 @@ mod migration_client;
 pub use migration_client::RoscaMigrationClient;
 pub use obligations::RoscaObligationClient;
 
-use crate::errors::{Error, ExtError, ExtError2, ExtError3};
+use crate::errors::{Error, ExtError, ExtError2, ExtError3, ExtError4};
 
 /// Every co-admin permission, each backed by one `ahjoor_common::roles` role.
 const ALL_CO_ADMIN_PERMISSIONS: [CoAdminPermission; 7] = [
@@ -285,6 +286,12 @@ impl AhjoorContract {
             &DataKey::MemberContributions,
             &Map::<Address, i128>::new(&env),
         );
+
+        // Admin commission: capped at creation and changed only by governance.
+        let admin_commission_bps = admin_commission::validate(&env, config.admin_commission_bps as i128);
+        env.storage()
+            .instance()
+            .set(&DataKey6::AdminCommissionBps, &admin_commission_bps);
 
         // Protocol Fee Configuration
         env.storage()
@@ -4725,6 +4732,12 @@ impl AhjoorContract {
             ProposalType::ChangeRoundDuration => {
                 round_duration::validate(&env, execution_data);
             }
+            ProposalType::ChangeAdminCommission => match execution_data {
+                Some(bps) => {
+                    admin_commission::validate(&env, bps);
+                }
+                None => panic_with_error!(&env, ExtError4::InvalidAdminCommission),
+            },
             _ => {}
         }
 
@@ -5445,6 +5458,9 @@ impl AhjoorContract {
             }
             ProposalType::ChangeRoundDuration => {
                 round_duration::schedule(&env, proposal.execution_data);
+            }
+            ProposalType::ChangeAdminCommission => {
+                admin_commission::apply_proposal(&env, proposal.execution_data);
             }
             ProposalType::MemberFreeze => {
                 let mut reasons: Map<u32, BytesN<32>> = env
@@ -7064,6 +7080,11 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Get the admin commission in basis points (0 = none).
+    pub fn get_admin_commission_bps(env: Env) -> u32 {
+        admin_commission::get_bps(&env)
     }
 
     /// Get the current protocol fee in basis points.
@@ -13289,6 +13310,8 @@ impl AhjoorContract {
             randomize_payout_order: overrides.randomize_payout_order.unwrap_or(false),
             reserve_enabled,
             reserve_contribution_bps,
+            // Admin commission is not inherited from the source group.
+            admin_commission_bps: 0,
         };
 
         // ── Initialize the new group ─────────────────────────────────────────
@@ -14015,6 +14038,7 @@ mod test_audit_trail;
 mod test_contrib_delegation;
 mod test_contribution_amount_governance;
 mod test_round_duration_governance;
+mod test_admin_commission;
 mod test_cosigner_guarantee;
 mod test_dissolution;
 mod test_emergency_loan;

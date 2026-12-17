@@ -1,4 +1,4 @@
-use crate::{errors::{Error, ExtError, ExtError2}, events, audit_trail, bans, charter, contribution_amount, cycle_limit, hardship, holdback, payout_escrow, payout_split, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
+use crate::{errors::{Error, ExtError, ExtError2}, admin_commission, events, audit_trail, bans, charter, contribution_amount, cycle_limit, hardship, holdback, payout_escrow, payout_split, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
 use soroban_sdk::{panic_with_error, token, Address, Bytes, BytesN, Env, Map, Vec};
 
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 100_000;
@@ -305,8 +305,10 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
             } else {
                 0
             };
+            // Admin commission is deducted from the same gross balance as the fee.
+            let commission_amount = admin_commission::commission_on(env, balance);
 
-            let mut payout_amount = balance - fee_amount;
+            let mut payout_amount = balance - fee_amount - commission_amount;
             if token_addr == base_token {
                 payout_amount -= holdback::hold_back(
                     env,
@@ -347,6 +349,15 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
                     );
                 }
                 record_member_payout(env, &payout_recipient, current_round, &token_addr, payout_amount);
+            }
+
+            // Pay the admin's commission
+            if commission_amount > 0 {
+                let admin = admin_commission::admin(env);
+                client.transfer(&env.current_contract_address(), &admin, &commission_amount);
+                if token_addr == base_token {
+                    events::emit_admin_commission_paid(env, current_round, commission_amount, admin);
+                }
             }
 
             // Transfer fee to fee recipient
