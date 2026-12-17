@@ -81,6 +81,7 @@ mod payment_contract {
         fn get_payment(env: Env, payment_id: u32) -> Payment;
         fn get_customer_payments(env: Env, customer: Address) -> Vec<u32>;
         fn get_invoice_hash(env: Env, payment_id: u32) -> Option<BytesN<32>>;
+        fn get_subscription_prorated_refund(env: Env, subscription_id: u32) -> (Address, i128);
     }
 }
 
@@ -902,6 +903,42 @@ impl AhjoorRefundContract {
         reason: String,
         reason_code: u32,
     ) -> u32 {
+        Self::request_refund_internal(
+            env, customer, payment_id, amount, reason, reason_code, None, None, None,
+        )
+    }
+
+    /// #1281: Like `request_refund`, but the amount is the unused, prorated part of
+    /// a cancelled subscription's last paid period, computed by the payments
+    /// contract from the recorded cancellation time. Only the subscriber may
+    /// request it. `payment_id` is the refund target, validated as in `request_refund`.
+    pub fn request_prorated_refund(
+        env: Env,
+        customer: Address,
+        payment_id: u32,
+        subscription_id: u32,
+        reason: String,
+        reason_code: u32,
+    ) -> u32 {
+        customer.require_auth();
+
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let (subscriber, amount) =
+            payment_client.get_subscription_prorated_refund(&subscription_id);
+
+        if subscriber != customer {
+            panic!("Only the subscriber can request a prorated refund");
+        }
+        if amount <= 0 {
+            panic!("No unused subscription period to refund");
+        }
+
         Self::request_refund_internal(
             env, customer, payment_id, amount, reason, reason_code, None, None, None,
         )
@@ -8826,6 +8863,9 @@ mod test_appeal;
 
 #[cfg(test)]
 mod test_appeal_fee;
+
+#[cfg(test)]
+mod test_prorated_refund;
 
 #[cfg(test)]
 mod test_restocking_fee;
