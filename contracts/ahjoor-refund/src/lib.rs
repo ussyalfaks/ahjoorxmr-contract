@@ -228,6 +228,8 @@ pub enum DataKey {
     RefundFeeBps,
     /// Fee recipient address (Issue #160)
     FeeRecipient,
+    /// Optional `ahjoor-treasury` address; when set, refund processing fees go here (#1274)
+    Treasury,
     /// Index: (merchant, reason_code) → Vec<u32> of refund IDs (#157)
     ReasonCodeRefunds(Address, u32),
     /// Count of refunds per (merchant, reason_code) (#157)
@@ -2299,11 +2301,7 @@ impl AhjoorRefundContract {
 
         // Transfer fee to fee recipient if configured
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(&env, refund_id, fee_amount);
             }
@@ -3902,11 +3900,7 @@ impl AhjoorRefundContract {
             }
 
             if fee_amount > 0 {
-                if let Some(fee_recipient) = env
-                    .storage()
-                    .instance()
-                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
-                {
+                if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     events::emit_refund_fee_collected(&env, refund_id, fee_amount);
                 }
@@ -4279,6 +4273,22 @@ impl AhjoorRefundContract {
         match recipient {
             Some(r) => env.storage().instance().set(&DataKey::FeeRecipient, &r),
             None => env.storage().instance().remove(&DataKey::FeeRecipient),
+        }
+    }
+
+    /// Get the optional treasury address that receives refund processing fees.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Treasury)
+    }
+
+    /// #1274: Admin: set (or clear) the `ahjoor-treasury` address. When set, refund
+    /// processing fees are sent to it instead of the fee recipient; when unset,
+    /// fees go to the fee recipient as before.
+    pub fn set_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        match treasury {
+            Some(t) => env.storage().instance().set(&DataKey::Treasury, &t),
+            None => env.storage().instance().remove(&DataKey::Treasury),
         }
     }
 
@@ -4811,6 +4821,19 @@ impl AhjoorRefundContract {
             PERSISTENT_BUMP_AMOUNT,
         );
         events::emit_refund_line_items_recorded(env, refund_id, payment_id, indices.clone());
+    }
+
+    /// #1274: Destination for refund processing fees: the treasury when set,
+    /// otherwise the fee recipient (if any).
+    fn processing_fee_destination(env: &Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Treasury)
+            .or_else(|| {
+                env.storage()
+                    .instance()
+                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
+            })
     }
 
     fn refund_recipient(refund: &Refund) -> Address {
@@ -5434,11 +5457,7 @@ impl AhjoorRefundContract {
         );
 
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(env, refund_id, fee_amount);
             }
@@ -6703,11 +6722,7 @@ impl AhjoorRefundContract {
                 );
             }
             if fee_amount > 0 {
-                if let Some(fee_recipient) = env
-                    .storage()
-                    .instance()
-                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
-                {
+                if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     events::emit_refund_fee_collected(&env, refund_id, fee_amount);
                 }
@@ -6824,11 +6839,7 @@ impl AhjoorRefundContract {
             );
         }
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(&env, refund_id, fee_amount);
             }
