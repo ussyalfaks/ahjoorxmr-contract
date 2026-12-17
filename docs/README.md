@@ -56,6 +56,7 @@ reference docs for the repository, grouped by contract.
 - [**Inspector Role**](inspector-role.md) — How a neutral inspector is assigned at escrow creation, the `submit_inspection_result` flow, dual-approval inspector replacement, and how the reputation score and threshold gate future assignments.
 - [**Escrow Revision Requests**](escrow-revision-requests.md) — Buyer revision requests, seller acknowledgement, rejection, escalation to dispute after the response deadline, the per-escrow revision cap and the response deadline setting.
 - [**Escrow Amendments and Deadline Extensions**](escrow-amendments.md) — When to use a signed amendment, a mutual deadline extension proposal, or a buyer-only extension, and how `set_max_deadline_extension` caps the buyer path.
+- [**Linked Parent-Child Escrows (Multi-Phase Projects)**](escrow-linked-projects.md) — How phase escrows are linked to a parent at creation, how to page through children with `get_child_escrows`, and how `get_project_status` rolls up child statuses, with a three-phase example.
 
 ---
 
