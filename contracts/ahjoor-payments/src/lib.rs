@@ -1468,7 +1468,10 @@ mod security_deposits;
 mod settlement_batches;
 pub use price_quotes::{OraclePricedPayment, PriceQuote};
 pub use security_deposits::{SecurityDeposit, SecurityDepositStatus};
-pub use settlement_batches::{PaymentSettlementBatch, MAX_SETTLEMENT_BATCH_PAGE_SIZE};
+pub use settlement_batches::{
+    MerchantStatement, PaymentSettlementBatch, MAX_SETTLEMENT_BATCH_PAGE_SIZE,
+    MAX_STATEMENT_WINDOW_LEDGERS,
+};
 
 /// #981: Pending time-locked payout address change.
 #[contracttype]
@@ -14024,6 +14027,9 @@ mod test_disputes_by_merchant;
 
 #[cfg(test)]
 mod test_settlement_batches;
+
+#[cfg(test)]
+mod test_merchant_statement;
 
 #[cfg(test)]
 mod test_beneficiary;
