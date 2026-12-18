@@ -64,6 +64,13 @@ mod refund_reserve {
     #[contractclient(name = "RefundReserveClient")]
     pub trait RefundReserveInterface {
         fn check_merchant_reserve(env: Env, merchant: Address) -> bool;
+        fn credit_reserve_from_settlement(
+            env: Env,
+            payment_contract: Address,
+            merchant: Address,
+            token: Address,
+            amount: i128,
+        );
     }
 }
 
@@ -1421,6 +1428,9 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// #1269: Persistent: bps of each settlement the merchant opted to deposit
+    /// into its ahjoor-refund merchant reserve (absent or 0 = opted out)
+    MerchantReserveContributionBps(Address),
 }
 
 mod price_quotes;
@@ -6438,6 +6448,35 @@ impl AhjoorPaymentsContract {
             .get(&DataKey3::PendingPayoutChange(merchant))
     }
 
+    // ── #1269: Auto-fund the merchant's refund reserve from settlements ──────
+
+    /// Merchant opts in to depositing `bps` of each settlement into its
+    /// ahjoor-refund merchant reserve. `bps = 0` opts out. Max 10_000.
+    pub fn set_reserve_contribution_bps(env: Env, merchant: Address, bps: u32) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+        if bps > 10_000 {
+            panic!("Reserve contribution bps cannot exceed 10000");
+        }
+        let key = DataKey4::MerchantReserveContributionBps(merchant.clone());
+        if bps == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &bps);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+        events::emit_reserve_contribution_set(&env, merchant, bps);
+    }
+
+    pub fn get_reserve_contribution_bps(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MerchantReserveContributionBps(merchant))
+            .unwrap_or(0)
+    }
+
     // ── #1051: Rolling reserve on merchant settlements ────────────────────────
 
     /// Admin: hold `bps` of each of `merchant`'s settlements for
@@ -8677,12 +8716,101 @@ impl AhjoorPaymentsContract {
             Self::hold_rolling_reserve(env, &payment.merchant, &payment.token, net_amount)
         };
 
-        let split_transfers = Self::distribute_net_payment(env, payment, net_amount - reserve_hold);
+        // #1269: deposit the merchant's opted-in share into its refund reserve.
+        let reserve_contribution = if has_split_recipients {
+            0
+        } else {
+            Self::contribute_to_refund_reserve(
+                env,
+                payment_id,
+                &payment.merchant,
+                &payment.token,
+                net_amount - reserve_hold,
+            )
+        };
+
+        let split_transfers = Self::distribute_net_payment(
+            env,
+            payment,
+            net_amount - reserve_hold - reserve_contribution,
+        );
         if split_transfers.len() > 0 {
             events::emit_payment_split_completed(env, payment_id, split_transfers);
         }
 
         Self::finish_finalize_payment(env, payment_id, payment, net_amount);
+    }
+
+    /// #1269: Deposits the merchant's opted-in share of `payout` into its
+    /// ahjoor-refund merchant reserve. Returns the amount deposited, or 0 when
+    /// the merchant has not opted in, no refund contract is configured, or the
+    /// deposit failed. A failed deposit emits `reserve_contribution_failed` and
+    /// the settlement continues without it.
+    fn contribute_to_refund_reserve(
+        env: &Env,
+        payment_id: u32,
+        merchant: &Address,
+        token: &Address,
+        payout: i128,
+    ) -> i128 {
+        let bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MerchantReserveContributionBps(merchant.clone()))
+            .unwrap_or(0);
+        if bps == 0 || payout <= 0 {
+            return 0;
+        }
+        let refund_addr: Address = match env
+            .storage()
+            .instance()
+            .get::<DataKey2, Address>(&DataKey2::RefundContract)
+        {
+            Some(addr) => addr,
+            None => return 0,
+        };
+        let amount = payout * bps as i128 / 10_000;
+        if amount <= 0 {
+            return 0;
+        }
+
+        // The refund contract credits its accounting first. Tokens follow in
+        // this same transaction, so if the credit fails it is rolled back
+        // above and no tokens move.
+        let credit = refund_reserve::RefundReserveClient::new(env, &refund_addr)
+            .try_credit_reserve_from_settlement(
+                &env.current_contract_address(),
+                merchant,
+                token,
+                &amount,
+            );
+        match credit {
+            Ok(Ok(())) => {
+                token::Client::new(env, token).transfer(
+                    &env.current_contract_address(),
+                    &refund_addr,
+                    &amount,
+                );
+                events::emit_reserve_contributed(
+                    env,
+                    payment_id,
+                    merchant.clone(),
+                    token.clone(),
+                    amount,
+                );
+                amount
+            }
+            _ => {
+                events::emit_reserve_contribution_failed(
+                    env,
+                    payment_id,
+                    merchant.clone(),
+                    token.clone(),
+                    amount,
+                );
+                0
+            }
+        }
     }
 
     /// Status transition, receipt, stats and tier bookkeeping shared by the

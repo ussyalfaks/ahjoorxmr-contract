@@ -7470,6 +7470,48 @@ impl AhjoorRefundContract {
             &amount,
         );
 
+        Self::credit_merchant_reserve_balance(&env, merchant, amount);
+    }
+
+    /// #1269: Credits `amount` of the reserve token to a merchant's reserve
+    /// from a settlement. Only the configured payment contract may call this.
+    /// The caller transfers the tokens to this contract right after a
+    /// successful call, in the same transaction, so a failed credit rolls
+    /// back with the settlement and nothing is left unaccounted for.
+    pub fn credit_reserve_from_settlement(
+        env: Env,
+        payment_contract: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+    ) {
+        Self::require_not_paused(&env);
+        let configured: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        if payment_contract != configured {
+            panic!("Only the payment contract may credit reserves");
+        }
+        payment_contract.require_auth();
+        if amount <= 0 {
+            panic!("Amount must be positive");
+        }
+        let reserve_token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey2::ReserveToken)
+            .unwrap_or_else(|| panic!("Reserve token not configured"));
+        if token != reserve_token {
+            panic!("Token does not match reserve token");
+        }
+        Self::credit_merchant_reserve_balance(&env, merchant, amount);
+    }
+
+    /// Adds `amount` to the canonical (#334) reserve balance of `merchant`.
+    /// Token movement is the caller's responsibility.
+    fn credit_merchant_reserve_balance(env: &Env, merchant: Address, amount: i128) {
         let mut balance: i128 = env
             .storage()
             .persistent()
@@ -7486,7 +7528,7 @@ impl AhjoorRefundContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
-        events::emit_merchant_reserve_deposited(&env, merchant, amount, balance);
+        events::emit_merchant_reserve_deposited(env, merchant, amount, balance);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
