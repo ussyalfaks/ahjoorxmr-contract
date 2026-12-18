@@ -1334,6 +1334,21 @@ pub fn emit_milestone_rejected(e: &Env, escrow_id: u32, milestone_index: u32) {
     );
 }
 
+/// #1252: emitted when a late milestone's payout is reduced by `penalty_bps`
+/// and `penalty_amount` is refunded to the buyer.
+pub fn emit_milestone_late_penalty_applied(
+    e: &Env,
+    escrow_id: u32,
+    milestone_index: u32,
+    penalty_bps: u32,
+    penalty_amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "MilestoneLatePenaltyApplied"),),
+        (escrow_id, milestone_index, penalty_bps, penalty_amount),
+    );
+}
+
 /// Event: Seller acknowledged top-up
 #[contractevent]
 #[derive(Clone, Debug)]

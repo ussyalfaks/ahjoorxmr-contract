@@ -1133,6 +1133,10 @@ pub struct MilestoneInput {
     pub name: String,
     pub release_bps: u32,
     pub description_hash: BytesN<32>,
+    /// #1252: optional delivery deadline (unix seconds). `None` = no deadline.
+    pub deadline: Option<u64>,
+    /// #1252: bps of this milestone's payout forfeited to the buyer when submitted late.
+    pub late_penalty_bps: u32,
 }
 
 #[contracttype]
@@ -1154,6 +1158,12 @@ pub struct MilestoneState {
     pub status: MilestoneStateStatus,
     pub delivery_hash: Option<BytesN<32>>,
     pub rejection_hash: Option<BytesN<32>>,
+    /// #1252: optional delivery deadline (unix seconds). `None` = no deadline.
+    pub deadline: Option<u64>,
+    /// #1252: bps of the payout forfeited to the buyer if submitted after `deadline`.
+    pub late_penalty_bps: u32,
+    /// #1252: true when the latest submission landed after `deadline`.
+    pub submitted_late: bool,
 }
 
 const MAX_PROTOCOL_FEE_BPS: u32 = 200; // 2%
@@ -10798,6 +10808,19 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowError::EscrowAmountMustBePositive);
         }
 
+        // #1252: validate optional per-milestone deadlines and late penalties.
+        for i in 0..milestones.len() {
+            let m = milestones.get(i).unwrap();
+            if let Some(milestone_deadline) = m.deadline {
+                if milestone_deadline <= env.ledger().timestamp() {
+                    panic_with_error!(&env, EscrowError::DeadlineMustBeFuture);
+                }
+            }
+            if m.late_penalty_bps > 10_000 {
+                panic_with_error!(&env, EscrowErrorExt3::PenaltyCannotExceed10000Bps);
+            }
+        }
+
         let request = EscrowCreateRequest {
             seller,
             arbiter,
@@ -10833,6 +10856,9 @@ impl AhjoorEscrowContract {
                 status: MilestoneStateStatus::Pending,
                 delivery_hash: None,
                 rejection_hash: None,
+                deadline: m.deadline,
+                late_penalty_bps: m.late_penalty_bps,
+                submitted_late: false,
             });
         }
 
@@ -10893,6 +10919,11 @@ impl AhjoorEscrowContract {
         state.status = MilestoneStateStatus::Submitted;
         state.delivery_hash = Some(delivery_hash.clone());
         state.rejection_hash = None;
+        // #1252: late submissions are accepted but flagged for the penalty at approval.
+        state.submitted_late = match state.deadline {
+            Some(milestone_deadline) => env.ledger().timestamp() > milestone_deadline,
+            None => false,
+        };
         states.set(milestone_index, state);
 
         env.storage()
@@ -10949,7 +10980,7 @@ impl AhjoorEscrowContract {
 
         // Calculate release amount using bps; final milestone gets remainder
         let is_last = milestone_index == states.len() - 1;
-        let amount_released = if is_last {
+        let gross_amount = if is_last {
             // Sum already-released amounts to compute remainder
             let mut already_released: i128 = 0;
             for i in 0..states.len() - 1 {
@@ -10963,12 +10994,28 @@ impl AhjoorEscrowContract {
             escrow.amount * state.release_bps as i128 / 10_000
         };
 
+        // #1252: a late submission forfeits `late_penalty_bps` of the payout back to the buyer.
+        let penalty_bps = state.late_penalty_bps;
+        let penalty_amount = if state.submitted_late {
+            gross_amount * penalty_bps as i128 / 10_000
+        } else {
+            0
+        };
+        let amount_released = gross_amount - penalty_amount;
+
         let token_client = token::Client::new(&env, &escrow.token);
         token_client.transfer(
             &env.current_contract_address(),
             &escrow.seller,
             &amount_released,
         );
+        if penalty_amount > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &escrow.buyer,
+                &penalty_amount,
+            );
+        }
 
         state.status = MilestoneStateStatus::Approved;
         states.set(milestone_index, state);
@@ -11000,6 +11047,15 @@ impl AhjoorEscrowContract {
         }
 
         events::emit_milestone_approved(&env, escrow_id, milestone_index, amount_released);
+        if penalty_amount > 0 {
+            events::emit_milestone_late_penalty_applied(
+                &env,
+                escrow_id,
+                milestone_index,
+                penalty_bps,
+                penalty_amount,
+            );
+        }
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
