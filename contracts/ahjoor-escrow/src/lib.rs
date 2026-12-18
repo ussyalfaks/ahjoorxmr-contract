@@ -22,6 +22,8 @@ const MAX_STATUS_HISTORY_ENTRIES: u32 = 20;
 const DEFAULT_REMINDER_WINDOW_SECONDS: u64 = 3_600;
 /// Default cap on a single buyer `extend_deadline` call: 30 days.
 const DEFAULT_MAX_DEADLINE_EXTENSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Default cap on a single mutual force-majeure hold: 30 days.
+const DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// Maximum number of escrow IDs accepted in one `emit_response_reminders` call.
 const MAX_REMINDER_BATCH_SIZE: u32 = 50;
 /// Upper bound on the keeper reward paid out of `auto_release_expired` (5%).
@@ -407,6 +409,16 @@ pub enum EscrowErrorExt5 {
     OnlyBuyerOrArbiterCanRefundMultiAssetEscrow = 43,
     /// Multi-asset escrow: the buyer may only self-refund after the deadline has passed.
     RefundNotYetAvailableBeforeDeadline = 44,
+    /// A force-majeure hold is already active on this escrow.
+    ForceMajeureHoldAlreadyActive = 45,
+    /// No force-majeure hold is active on this escrow.
+    NoActiveForceMajeureHold = 46,
+    /// Only the escrow's buyer or seller may end a force-majeure hold.
+    OnlyBuyerOrSellerCanEndForceMajeureHold = 47,
+    /// Only the escrow's own buyer and seller may place a force-majeure hold.
+    OnlyEscrowPartiesCanPlaceForceMajeureHold = 48,
+    /// Deadlines cannot be changed while the escrow is on a force-majeure hold.
+    CannotChangeDeadlineWhileOnForceMajeureHold = 49,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -723,6 +735,16 @@ pub struct DeadlineProposal {
     pub proposer: Address,
     pub new_deadline: u64,
     pub proposed_at: u64,
+}
+
+/// Active mutual force-majeure hold. While present, the escrow's deadline clock is
+/// frozen at `started_at`; ending the hold shifts every frozen deadline forward.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForceMajeureHold {
+    pub started_at: u64,
+    /// Hard stop: the hold freezes the clock no further than this timestamp.
+    pub max_end: u64,
 }
 
 #[contracttype]
@@ -1048,6 +1070,10 @@ pub enum DataKey3 {
     MultiAssetEscrowCounter,
     /// multi_asset_escrow_id -> MultiAssetEscrow
     MultiAssetEscrow(u32),
+    /// Active mutual force-majeure hold per escrow (escrow_id → ForceMajeureHold)
+    ForceMajeureHold(u32),
+    /// Admin-configurable cap (seconds) on the length of a single force-majeure hold.
+    MaxForceMajeureHoldSeconds,
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -3398,7 +3424,7 @@ impl AhjoorEscrowContract {
         let dispute = Dispute {
             escrow_id,
             reason: reason.clone(),
-            created_at: env.ledger().timestamp(),
+            created_at: Self::escrow_clock(&env, escrow_id),
             resolved: false,
             dispute_amount,
             timeout_seconds: escrow.extensions.dispute_timeout_seconds,
@@ -3413,7 +3439,7 @@ impl AhjoorEscrowContract {
         );
 
         // Record dispute deadline start timestamp for timeout tracking
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(&env, escrow_id);
         env.storage()
             .persistent()
             .set(&DataKey::DisputeDeadlineStart(escrow_id), &now);
@@ -3915,7 +3941,7 @@ impl AhjoorEscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         let effective_timeout = dispute.timeout_seconds.unwrap_or(default_timeout);
 
-        let elapsed = env.ledger().timestamp() - dispute.created_at;
+        let elapsed = Self::escrow_clock(&env, escrow_id).saturating_sub(dispute.created_at);
         if elapsed > effective_timeout {
             events::emit_dispute_escalated(&env, escrow_id, effective_timeout);
             return true;
@@ -4055,8 +4081,8 @@ impl AhjoorEscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         let effective_timeout = dispute.timeout_seconds.unwrap_or(default_timeout);
 
-        // Check if deadline has passed
-        let now = env.ledger().timestamp();
+        // Check if deadline has passed (force-majeure hold time is excluded)
+        let now = Self::escrow_clock(&env, escrow_id);
         let elapsed = now.saturating_sub(deadline_start);
         // The timeout must have strictly passed, not merely been reached.
         if elapsed <= effective_timeout {
@@ -4323,7 +4349,7 @@ impl AhjoorEscrowContract {
         {
             env.storage().persistent().set(
                 &DataKey::DisputeDeadlineStart(escrow_id),
-                &env.ledger().timestamp(),
+                &Self::escrow_clock(&env, escrow_id),
             );
         }
         events::emit_arbiter_recused(&env, escrow_id, arbiter, new_arbiter, reason_hash);
@@ -4913,7 +4939,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowError::EscrowIsNotActive);
         }
 
-        if env.ledger().timestamp() <= escrow.deadline {
+        if Self::escrow_clock(&env, escrow_id) <= escrow.deadline {
             panic_with_error!(&env, EscrowErrorExt::EscrowHasNotExpiredYet);
         }
 
@@ -5024,6 +5050,8 @@ impl AhjoorEscrowContract {
         if caller != escrow.buyer && caller != escrow.seller {
             panic_with_error!(&env, EscrowErrorExt::OnlyBuyerOrSellerCanAcceptDeadlineExtension);
         }
+
+        Self::require_not_on_force_majeure_hold(&env, escrow_id);
 
         if escrow.status == EscrowStatus::Disputed || Self::is_terminal_escrow_status(escrow.status)
         {
@@ -5269,6 +5297,7 @@ impl AhjoorEscrowContract {
             if deadline <= now {
                 panic_with_error!(&env, EscrowError::InvalidDeadline);
             }
+            Self::require_not_on_force_majeure_hold(&env, escrow_id);
         }
 
         let mut escrow: Escrow = env
@@ -6907,7 +6936,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey::LastBuyerAction(escrow_id))
             .unwrap_or(escrow.created_at);
 
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(&env, escrow_id);
         let inactivity_seconds = now.saturating_sub(last_action);
 
         if inactivity_seconds < escrow.extensions.buyer_inactivity_secs {
@@ -7881,7 +7910,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt3::OnlySolverCanSubmitMilestones);
         }
 
-        let current_time = env.ledger().timestamp();
+        let current_time = Self::escrow_clock(&env, escrow_id);
         if current_time > escrow.deadline {
             panic_with_error!(&env, EscrowErrorExt3::SubmissionDeadlineHasPassed);
         }
@@ -8955,6 +8984,8 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerCanExtendDeadline);
         }
 
+        Self::require_not_on_force_majeure_hold(&env, escrow_id);
+
         // Reject terminal escrows.
         if Self::is_terminal_escrow_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt::EscrowAlreadyTerminal);
@@ -9066,6 +9097,132 @@ impl AhjoorEscrowContract {
             .instance()
             .get(&DataKey3::MaxDeadlineExtensionSeconds)
             .unwrap_or(DEFAULT_MAX_DEADLINE_EXTENSION_SECONDS)
+    }
+
+    // -------------------------------------------------------------------------
+    // Mutual force-majeure hold
+    // -------------------------------------------------------------------------
+
+    /// Place an escrow on a mutual force-majeure hold. Both the buyer and the
+    /// seller must authorize the call. While held, the auto-release, inactivity
+    /// and dispute timeout clocks do not advance. The hold freezes the clock for
+    /// at most the admin-configured cap (`MaxForceMajeureHoldSeconds`).
+    pub fn place_force_majeure_hold(env: Env, buyer: Address, seller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        buyer.require_auth();
+        seller.require_auth();
+
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if buyer != escrow.buyer || seller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyEscrowPartiesCanPlaceForceMajeureHold);
+        }
+        if Self::is_terminal_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt::EscrowAlreadyTerminal);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::ForceMajeureHoldAlreadyActive);
+        }
+
+        let max_hold: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey3::MaxForceMajeureHoldSeconds)
+            .unwrap_or(DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS);
+        let now = env.ledger().timestamp();
+        let hold = ForceMajeureHold {
+            started_at: now,
+            max_end: now.saturating_add(max_hold),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::ForceMajeureHold(escrow_id), &hold);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::ForceMajeureHold(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_force_majeure_hold_started(&env, escrow_id, now, hold.max_end);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// End an active force-majeure hold. Either the buyer or the seller may end it.
+    /// Every frozen deadline (escrow deadline, inactivity clock, dispute clock and
+    /// pending deadline proposals) is extended by the time the hold was active.
+    /// If the hold outlived its cap, only the capped duration is applied.
+    pub fn end_force_majeure_hold(env: Env, caller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if caller != escrow.buyer && caller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanEndForceMajeureHold);
+        }
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::NoActiveForceMajeureHold);
+        }
+
+        let held = Self::force_majeure_held_seconds(&env, escrow_id);
+        Self::shift_deadlines_after_hold(&env, escrow_id, &mut escrow, held);
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::ForceMajeureHold(escrow_id));
+        Self::save_escrow(&env, escrow_id, &escrow);
+
+        events::emit_force_majeure_hold_ended(&env, escrow_id, env.ledger().timestamp(), held);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin sets the maximum length (seconds) of a single force-majeure hold.
+    pub fn set_max_force_majeure_hold(env: Env, admin: Address, max_seconds: u64) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        if max_seconds == 0 {
+            panic_with_error!(&env, EscrowErrorExt::TimeoutMustBePositive);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxForceMajeureHoldSeconds, &max_seconds);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Read the configured maximum length (seconds) of a force-majeure hold.
+    pub fn get_max_force_majeure_hold(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxForceMajeureHoldSeconds)
+            .unwrap_or(DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS)
     }
 
     // --- Internal Helpers ---
@@ -9763,13 +9920,103 @@ impl AhjoorEscrowContract {
         events::emit_escrow_auto_renewed(env, old_escrow_id, new_escrow_id, renewals_remaining);
     }
 
+    /// Seconds of the escrow's force-majeure hold elapsed as of now, capped at the
+    /// hold's `max_end`. Zero when the escrow is not on hold.
+    fn force_majeure_held_seconds(env: &Env, escrow_id: u32) -> u64 {
+        match env
+            .storage()
+            .persistent()
+            .get::<_, ForceMajeureHold>(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            Some(hold) => env
+                .ledger()
+                .timestamp()
+                .min(hold.max_end)
+                .saturating_sub(hold.started_at),
+            None => 0,
+        }
+    }
+
+    /// The escrow's deadline clock: wall-clock time minus any force-majeure hold time.
+    /// Auto-release, inactivity and dispute timeouts are evaluated against this clock,
+    /// so they do not advance while the escrow is on hold.
+    fn escrow_clock(env: &Env, escrow_id: u32) -> u64 {
+        env.ledger()
+            .timestamp()
+            .saturating_sub(Self::force_majeure_held_seconds(env, escrow_id))
+    }
+
+    fn require_not_on_force_majeure_hold(env: &Env, escrow_id: u32) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(env, EscrowErrorExt5::CannotChangeDeadlineWhileOnForceMajeureHold);
+        }
+    }
+
+    /// Extend every deadline frozen by a hold by `held` seconds. Covers the escrow
+    /// deadline, the inactivity clock, the dispute clock and pending deadline proposals.
+    fn shift_deadlines_after_hold(env: &Env, escrow_id: u32, escrow: &mut Escrow, held: u64) {
+        if held == 0 {
+            return;
+        }
+
+        escrow.deadline = escrow.deadline.saturating_add(held);
+
+        let last_action_key = DataKey::LastBuyerAction(escrow_id);
+        if let Some(last_action) = env.storage().persistent().get::<_, u64>(&last_action_key) {
+            env.storage()
+                .persistent()
+                .set(&last_action_key, &last_action.saturating_add(held));
+        }
+
+        let dispute_start_key = DataKey::DisputeDeadlineStart(escrow_id);
+        if let Some(start) = env.storage().persistent().get::<_, u64>(&dispute_start_key) {
+            env.storage()
+                .persistent()
+                .set(&dispute_start_key, &start.saturating_add(held));
+        }
+
+        let dispute_key = DataKey::Dispute(escrow_id);
+        if let Some(mut dispute) = env.storage().persistent().get::<_, Dispute>(&dispute_key) {
+            dispute.created_at = dispute.created_at.saturating_add(held);
+            env.storage().persistent().set(&dispute_key, &dispute);
+        }
+
+        let deadline_proposal_key = DataKey::DeadlineProposal(escrow_id);
+        if let Some(mut proposal) = env
+            .storage()
+            .persistent()
+            .get::<_, DeadlineProposal>(&deadline_proposal_key)
+        {
+            proposal.new_deadline = proposal.new_deadline.saturating_add(held);
+            env.storage()
+                .persistent()
+                .set(&deadline_proposal_key, &proposal);
+        }
+
+        let amendment_key = DataKey2::AmendmentProposal(escrow_id);
+        if let Some(mut proposal) = env
+            .storage()
+            .persistent()
+            .get::<_, AmendmentProposal>(&amendment_key)
+        {
+            if let Some(new_deadline) = proposal.new_deadline {
+                proposal.new_deadline = Some(new_deadline.saturating_add(held));
+                env.storage().persistent().set(&amendment_key, &proposal);
+            }
+        }
+    }
+
     /// Update the LastBuyerAction timestamp for inactivity tracking (#150).
     /// Only records when inactivity release is enabled for the escrow.
     fn update_last_buyer_action(env: &Env, escrow: &Escrow) {
         if escrow.extensions.buyer_inactivity_secs == 0 {
             return;
         }
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(env, escrow.id);
         env.storage()
             .persistent()
             .set(&DataKey::LastBuyerAction(escrow.id), &now);
@@ -11494,3 +11741,6 @@ mod test_multi_asset_escrow;
 
 #[cfg(test)]
 mod test_revision_requests;
+
+#[cfg(test)]
+mod test_force_majeure_hold;
