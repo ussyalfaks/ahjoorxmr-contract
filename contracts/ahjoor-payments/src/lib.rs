@@ -315,6 +315,8 @@ pub enum ExtError {
     PaymentRequestExhausted = 86,
     /// tax_bps supplied to set_merchant_tax exceeds 10_000.
     TaxBpsExceedsMax = 87,
+    /// #1268: payment would push a merchant over its probation volume cap.
+    MerchantProbationCapExceeded = 88,
 }
 
 /// Domain errors for settlement batches (#1163), price-lock quotes (#1165)
@@ -1001,6 +1003,28 @@ pub struct InvoiceCountCap {
     pub max_count: u32,
 }
 
+/// Probation record for a newly approved merchant (#1268). Payments are
+/// capped at `volume_cap` in total until `ends_at` (unix seconds).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantProbation {
+    pub started_at: u64,
+    pub ends_at: u64,
+    pub volume_cap: i128,
+    pub volume_used: i128,
+}
+
+/// Probation status view for a merchant (#1268).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantProbationStatus {
+    pub active: bool,
+    pub started_at: u64,
+    pub ends_at: u64,
+    pub volume_cap: i128,
+    pub volume_used: i128,
+}
+
 /// Rolling invoice-count window state for a merchant (#804).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1431,6 +1455,12 @@ pub enum DataKey4 {
     /// #1269: Persistent: bps of each settlement the merchant opted to deposit
     /// into its ahjoor-refund merchant reserve (absent or 0 = opted out)
     MerchantReserveContributionBps(Address),
+    /// #1268: Instance: probation length in seconds for newly approved merchants (absent or 0 = disabled)
+    MerchantProbationLength,
+    /// #1268: Instance: total payment volume allowed during a merchant's probation
+    MerchantProbationVolumeCap,
+    /// #1268: Persistent: probation record for a merchant
+    MerchantProbation(Address),
 }
 
 mod price_quotes;
@@ -2042,6 +2072,7 @@ impl AhjoorPaymentsContract {
         // Merchant allowlist check (#58)
         Self::require_merchant_approved(&env, &merchant);
         Self::require_merchant_reserve(&env, &merchant);
+        Self::enforce_merchant_probation(&env, &merchant, amount);
 
         // Blocklist lazy-expiry check: if customer is blocked, reject unless entry expired
         if env
@@ -4155,6 +4186,87 @@ impl AhjoorPaymentsContract {
             })
     }
 
+    /// Admin sets the probation length in seconds and the total payment volume
+    /// allowed during probation for merchants approved from now on (#1268).
+    /// `length_seconds = 0` disables probation.
+    pub fn set_merchant_probation_config(
+        env: Env,
+        admin: Address,
+        length_seconds: u64,
+        volume_cap: i128,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        if volume_cap < 0 {
+            panic!("volume_cap cannot be negative");
+        }
+        if length_seconds > 0 && volume_cap == 0 {
+            panic!("volume_cap must be positive when probation is enabled");
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey4::MerchantProbationLength, &length_seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey4::MerchantProbationVolumeCap, &volume_cap);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin ends a merchant's probation early (#1268).
+    pub fn end_merchant_probation(env: Env, admin: Address, merchant: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        let key = DataKey4::MerchantProbation(merchant);
+        let mut probation: MerchantProbation = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No probation record for merchant");
+        let now = env.ledger().timestamp();
+        if now >= probation.ends_at {
+            panic!("Probation already ended");
+        }
+
+        probation.ends_at = now;
+        env.storage().persistent().set(&key, &probation);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Returns a merchant's probation status (#1268). A merchant that was never
+    /// on probation returns an inactive, zeroed status.
+    pub fn get_merchant_probation(env: Env, merchant: Address) -> MerchantProbationStatus {
+        let now = env.ledger().timestamp();
+        match env
+            .storage()
+            .persistent()
+            .get::<_, MerchantProbation>(&DataKey4::MerchantProbation(merchant))
+        {
+            Some(p) => MerchantProbationStatus {
+                active: now < p.ends_at,
+                started_at: p.started_at,
+                ends_at: p.ends_at,
+                volume_cap: p.volume_cap,
+                volume_used: p.volume_used,
+            },
+            None => MerchantProbationStatus {
+                active: false,
+                started_at: 0,
+                ends_at: 0,
+                volume_cap: 0,
+                volume_used: 0,
+            },
+        }
+    }
+
     /// Propose a new admin address. Only the current admin can propose.
     pub fn propose_admin_transfer(env: Env, proposed_admin: Address) {
         Self::require_not_paused(&env);
@@ -5626,6 +5738,16 @@ impl AhjoorPaymentsContract {
             .unwrap_or(0);
         if collateral < min_collateral {
             panic!("Merchant collateral below minimum required");
+        }
+
+        // #1268: a merchant moving into the approved state starts probation
+        let was_approved: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantApproved(merchant.clone()))
+            .unwrap_or(false);
+        if !was_approved {
+            Self::start_merchant_probation(&env, &merchant);
         }
 
         env.storage()
@@ -9397,6 +9519,66 @@ impl AhjoorPaymentsContract {
         env.storage().persistent().set(&window_key, &window);
         env.storage().persistent().extend_ttl(
             &window_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Starts a probation window for a newly approved merchant (#1268).
+    /// No-op when probation is disabled (length 0).
+    fn start_merchant_probation(env: &Env, merchant: &Address) {
+        let length: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey4::MerchantProbationLength)
+            .unwrap_or(0);
+        if length == 0 {
+            return;
+        }
+        let volume_cap: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey4::MerchantProbationVolumeCap)
+            .unwrap_or(0);
+        let now = env.ledger().timestamp();
+        let key = DataKey4::MerchantProbation(merchant.clone());
+        env.storage().persistent().set(
+            &key,
+            &MerchantProbation {
+                started_at: now,
+                ends_at: now.saturating_add(length),
+                volume_cap,
+                volume_used: 0,
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Enforces the probation volume cap and records the payment (#1268).
+    /// No-op once probation has ended or if the merchant never had one.
+    fn enforce_merchant_probation(env: &Env, merchant: &Address, amount: i128) {
+        let key = DataKey4::MerchantProbation(merchant.clone());
+        let mut probation: MerchantProbation = match env.storage().persistent().get(&key) {
+            Some(p) => p,
+            None => return,
+        };
+        if env.ledger().timestamp() >= probation.ends_at {
+            return;
+        }
+
+        let new_volume = probation.volume_used.saturating_add(amount);
+        if new_volume > probation.volume_cap {
+            panic_with_error!(env, ExtError::MerchantProbationCapExceeded);
+        }
+
+        probation.volume_used = new_volume;
+        env.storage().persistent().set(&key, &probation);
+        env.storage().persistent().extend_ttl(
+            &key,
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
@@ -13929,6 +14111,7 @@ mod test;
 mod test_appeal_rejection_cooldown;
 mod test_get_withdrawal_limit;
 mod test_get_max_invoices_per_period;
+mod test_merchant_probation;
 mod test_get_default_withdrawal_limits;
 mod test_get_payment_expiry_bounds;
 #[cfg(test)]
