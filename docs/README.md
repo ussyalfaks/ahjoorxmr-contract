@@ -5,6 +5,7 @@ reference docs for the repository, grouped by contract.
 
 ## `ahjoor-payments`
 
+- [**Shared Fee Treasury**](treasury.md) — How the protocol fee rate and fee-recipient address are configured, how net proceeds are distributed across split recipients on settlement, how to preview a distribution off-chain, the two-step admin transfer that guards custody, and how integer-division rounding dust is handled.
 - [**Payout Address Rotation**](payments-payout-address-rotation.md) — How merchants can securely change their payout address with a delay period for stolen-key protection.
 - [**Failed Auto-Debit Retry Queue in ahjoor-payments**](payments-retry-queue.md) — Configurable exponential back-off retry queue for failed recurring debits, early customer retry trigger, max attempt handling, and recurring invoice cycle integration.
 - [**Merchant Collateral in ahjoor-payments**](payments-collateral.md) — Overview of required collateral deposits, minimum balances, withdrawals, and dispute slashing.
