@@ -13,6 +13,7 @@
 //! | ahjoor-escrow        | 3000 – 3299 |
 //! | ahjoor-refund        | 4000 – 4099 |
 //! | ahjoor-token-whitelist | 5000 – 5099 |
+//! | ahjoor-common        | 6000 – 6099 |
 //!
 //! On-chain contracts continue to use their existing small discriminants (1–118
 //! for rosca, 1–56 for payments, etc.) because `#[contracterror]` must produce
@@ -502,6 +503,24 @@ pub mod whitelist {
 }
 
 // ---------------------------------------------------------------------------
+// ahjoor-common / ReputationRegistry (6000–6099)
+// ---------------------------------------------------------------------------
+
+pub mod common {
+    /// See [`crate::rosca::COUNT`] for why this exists.
+    pub const COUNT: usize = 8;
+
+    pub const NOT_INITIALIZED: u32      = 6001;
+    pub const ALREADY_INITIALIZED: u32  = 6002;
+    pub const UNAUTHORIZED: u32         = 6003;
+    pub const SOURCE_NOT_ALLOWED: u32   = 6004;
+    pub const INVALID_WEIGHT: u32       = 6005;
+    pub const INVALID_SCORE: u32        = 6006;
+    pub const TOO_MANY_SOURCES: u32     = 6007;
+    pub const RATE_LIMIT_EXCEEDED: u32  = 6008;
+}
+
+// ---------------------------------------------------------------------------
 // Convenience: machine-readable error descriptor
 // ---------------------------------------------------------------------------
 
@@ -945,6 +964,16 @@ pub static ALL_ERRORS: &[ErrorEntry] = &[
     ErrorEntry { code: whitelist::TOKEN_ALREADY_HAS_QUOTA, name: "TokenAlreadyHasQuota", contract: "ahjoor-token-whitelist" },
     ErrorEntry { code: whitelist::TOKEN_HAS_NO_QUOTA, name: "TokenHasNoQuota", contract: "ahjoor-token-whitelist" },
     ErrorEntry { code: whitelist::RISK_TIER_NOT_DEFINED, name: "RiskTierNotDefined", contract: "ahjoor-token-whitelist" },
+
+    // common / ReputationRegistry (8 entries — must match common::COUNT)
+    ErrorEntry { code: common::NOT_INITIALIZED, name: "NotInitialized", contract: "ahjoor-common" },
+    ErrorEntry { code: common::ALREADY_INITIALIZED, name: "AlreadyInitialized", contract: "ahjoor-common" },
+    ErrorEntry { code: common::UNAUTHORIZED, name: "Unauthorized", contract: "ahjoor-common" },
+    ErrorEntry { code: common::SOURCE_NOT_ALLOWED, name: "SourceNotAllowed", contract: "ahjoor-common" },
+    ErrorEntry { code: common::INVALID_WEIGHT, name: "InvalidWeight", contract: "ahjoor-common" },
+    ErrorEntry { code: common::INVALID_SCORE, name: "InvalidScore", contract: "ahjoor-common" },
+    ErrorEntry { code: common::TOO_MANY_SOURCES, name: "TooManySources", contract: "ahjoor-common" },
+    ErrorEntry { code: common::RATE_LIMIT_EXCEEDED, name: "RateLimitExceeded", contract: "ahjoor-common" },
 ];
 
 /// Look up an `ErrorEntry` by its numeric code.
@@ -980,6 +1009,10 @@ mod tests {
         let entry = error_name_from_code(whitelist::NOT_INITIALIZED).expect("known code");
         assert_eq!(entry.name, "NotInitialized");
         assert_eq!(entry.contract, "ahjoor-token-whitelist");
+
+        let entry = error_name_from_code(common::RATE_LIMIT_EXCEEDED).expect("known code");
+        assert_eq!(entry.name, "RateLimitExceeded");
+        assert_eq!(entry.contract, "ahjoor-common");
     }
 
     #[test]
@@ -1018,6 +1051,7 @@ mod tests {
             ("ahjoor-escrow", escrow::COUNT),
             ("ahjoor-refund", refund::COUNT),
             ("ahjoor-token-whitelist", whitelist::COUNT),
+            ("ahjoor-common", common::COUNT),
         ];
 
         for (contract, count) in expected {
@@ -1046,6 +1080,7 @@ mod tests {
                 "ahjoor-escrow"           => (3000..=3299).contains(&entry.code),
                 "ahjoor-refund"           => (4000..=4099).contains(&entry.code),
                 "ahjoor-token-whitelist"  => (5000..=5099).contains(&entry.code),
+                "ahjoor-common"           => (6000..=6099).contains(&entry.code),
                 _                         => false,
             };
             assert!(
