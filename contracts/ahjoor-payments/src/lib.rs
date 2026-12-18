@@ -1205,6 +1205,10 @@ pub enum DataKey2 {
     CustomerBlockEntry(Address, Address),
     /// Persistent: per-merchant revenue dashboard summary (#226)
     MerchantSummary(Address),
+    /// Persistent: number of payments a merchant has created (#1276 period index length)
+    MerchantPaymentLedgerCount(Address),
+    /// Persistent: creation ledger of a merchant's nth payment (0-based, non-decreasing) (#1276)
+    MerchantPaymentLedger(Address, u32),
     // --- #239: Loyalty Points ---
     /// Instance: points earned per 1_000_000 units of payment token
     LoyaltyPointsPerUnit,
@@ -9490,6 +9494,22 @@ impl AhjoorPaymentsContract {
         s.payments_created += 1;
         Self::save_merchant_stats(env, merchant, &s);
 
+        // #1276: Record the creation ledger so period counts can be derived.
+        let count_key = DataKey2::MerchantPaymentLedgerCount(merchant.clone());
+        let n: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let ledger_key = DataKey2::MerchantPaymentLedger(merchant.clone(), n);
+        env.storage()
+            .persistent()
+            .set(&ledger_key, &env.ledger().sequence());
+        env.storage().persistent().set(&count_key, &(n + 1));
+        for key in [&ledger_key, &count_key] {
+            env.storage().persistent().extend_ttl(
+                key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
         // #226: Track pending count in MerchantSummary
         let key = DataKey2::MerchantSummary(merchant.clone());
         let mut summary: MerchantSummary =
@@ -10193,6 +10213,53 @@ impl AhjoorPaymentsContract {
             summary.failed_count,
             summary.pending_count,
         )
+    }
+
+    /// #1276: Number of payments a merchant created with creation ledger in
+    /// `[from_ledger, to_ledger]` (inclusive).
+    pub fn get_merchant_payments_in_range(
+        env: Env,
+        merchant: Address,
+        from_ledger: u32,
+        to_ledger: u32,
+    ) -> u32 {
+        if from_ledger > to_ledger {
+            panic!("InvalidLedgerRange");
+        }
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::MerchantPaymentLedgerCount(merchant.clone()))
+            .unwrap_or(0);
+        // Creation ledgers are non-decreasing by index, so both bounds are binary searches.
+        let lower = Self::merchant_payment_lower_bound(&env, &merchant, total, from_ledger as u64);
+        let upper =
+            Self::merchant_payment_lower_bound(&env, &merchant, total, to_ledger as u64 + 1);
+        upper - lower
+    }
+
+    /// Smallest index `i` in `[0, total)` whose creation ledger is `>= target`, or `total`.
+    fn merchant_payment_lower_bound(
+        env: &Env,
+        merchant: &Address,
+        total: u32,
+        target: u64,
+    ) -> u32 {
+        let (mut lo, mut hi) = (0u32, total);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ledger: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey2::MerchantPaymentLedger(merchant.clone(), mid))
+                .unwrap_or(0);
+            if (ledger as u64) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// Admin resets a merchant's dashboard counters.
