@@ -18,6 +18,8 @@ use soroban_sdk::{
 
 const INSTANCE_TTL_THRESHOLD: u32 = 17_280 * 30;
 const INSTANCE_TTL_BUMP: u32 = 17_280 * 60;
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280 * 30;
+const PERSISTENT_TTL_BUMP: u32 = 17_280 * 60;
 /// Upper bound on the guardian set so approval checks stay cheap.
 pub const MAX_GUARDIANS: u32 = 20;
 
@@ -47,6 +49,8 @@ enum DataKey {
     Guardians,
     Threshold,
     Paused,
+    ScopedPaused(Address),
+    ScopedPauseReason(Address),
 }
 
 #[contracttype]
@@ -74,6 +78,23 @@ pub struct GlobalResumed {
 pub struct GuardiansUpdated {
     pub guardians: Vec<Address>,
     pub threshold: u32,
+}
+
+#[contractevent(topics = ["contract_paused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractPaused {
+    #[topic]
+    pub contract: Address,
+    pub approvers: Vec<Address>,
+    pub reason: String,
+}
+
+#[contractevent(topics = ["contract_resumed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractResumed {
+    #[topic]
+    pub contract: Address,
+    pub approvers: Vec<Address>,
 }
 
 #[contract]
@@ -114,6 +135,54 @@ impl PauseRegistryContract {
         GlobalResumed { approvers }.publish(&env);
     }
 
+    /// Pauses a single contract while leaving the rest of the protocol running.
+    pub fn pause_contract(env: Env, approvers: Vec<Address>, contract: Address, reason: String) {
+        Self::require_quorum(&env, &approvers);
+        if Self::is_contract_paused(env.clone(), contract.clone()) {
+            panic_with_error!(&env, PauseRegistryError::AlreadyPaused);
+        }
+        let key = DataKey::ScopedPaused(contract.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_BUMP,
+        );
+        let reason_key = DataKey::ScopedPauseReason(contract.clone());
+        env.storage().persistent().set(&reason_key, &reason);
+        env.storage().persistent().extend_ttl(
+            &reason_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_BUMP,
+        );
+        Self::bump(&env);
+        ContractPaused { contract, approvers, reason }.publish(&env);
+    }
+
+    /// Lifts a pause scoped to a single contract.
+    pub fn resume_contract(env: Env, approvers: Vec<Address>, contract: Address) {
+        Self::require_quorum(&env, &approvers);
+        if !Self::is_contract_paused(env.clone(), contract.clone()) {
+            panic_with_error!(&env, PauseRegistryError::NotPaused);
+        }
+        let key = DataKey::ScopedPaused(contract.clone());
+        env.storage().persistent().remove(&key);
+        let reason_key = DataKey::ScopedPauseReason(contract.clone());
+        env.storage().persistent().remove(&reason_key);
+        Self::bump(&env);
+        ContractResumed { contract, approvers }.publish(&env);
+    }
+
+    /// Alias for `pause_contract`: pauses a single contract address.
+    pub fn pause_scoped(env: Env, approvers: Vec<Address>, contract: Address, reason: String) {
+        Self::pause_contract(env, approvers, contract, reason);
+    }
+
+    /// Alias for `resume_contract`: resumes a single contract address.
+    pub fn resume_scoped(env: Env, approvers: Vec<Address>, contract: Address) {
+        Self::resume_contract(env, approvers, contract);
+    }
+
     /// Rotates the guardian set; requires a quorum of the *current* set.
     pub fn set_guardians(env: Env, approvers: Vec<Address>, guardians: Vec<Address>, threshold: u32) {
         Self::require_quorum(&env, &approvers);
@@ -124,6 +193,24 @@ impl PauseRegistryContract {
 
     pub fn is_paused(env: Env) -> bool {
         env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    }
+
+    pub fn is_contract_paused(env: Env, contract: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ScopedPaused(contract))
+            .unwrap_or(false)
+    }
+
+    /// Alias for `is_contract_paused`.
+    pub fn is_scoped_paused(env: Env, contract: Address) -> bool {
+        Self::is_contract_paused(env, contract)
+    }
+
+    pub fn get_contract_pause_reason(env: Env, contract: Address) -> Option<String> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ScopedPauseReason(contract))
     }
 
     pub fn get_guardian_config(env: Env) -> GuardianConfig {
