@@ -39,6 +39,8 @@ mod audit_trail;
 mod bans;
 mod charter;
 mod contribution_amount;
+mod contribute_check;
+mod insurance_pricing;
 mod cycle_limit;
 mod errors;
 mod escrow_client;
@@ -752,6 +754,60 @@ impl AhjoorContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    // ─── #1291: Credit-score-priced insurance ─────────────────────────────────
+
+    /// Admin: base insurance contribution rate (bps of each contribution)
+    /// auto-deducted into the insurance pool. 0 disables the deduction.
+    pub fn set_insurance_contribution_bps(env: Env, admin: Address, bps: u32) {
+        internals::check_not_paused(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        insurance_pricing::set_base_rate_bps(&env, bps);
+        events::emit_insurance_rate_set(&env, bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_insurance_contribution_bps(env: Env) -> u32 {
+        insurance_pricing::base_rate_bps(&env)
+    }
+
+    /// Admin: credit score bands scaling the base insurance rate. Bands must
+    /// be strictly ascending by `min_score`, with `multiplier_bps` in
+    /// 1..=100_000 (10_000 = 1x). Members below the lowest band pay the base
+    /// rate. An empty list clears the bands.
+    pub fn set_insurance_score_bands(env: Env, admin: Address, bands: Vec<InsuranceScoreBand>) {
+        internals::check_not_paused(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        insurance_pricing::set_bands(&env, &bands);
+        events::emit_insurance_bands_set(&env, bands);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_insurance_score_bands(env: Env) -> Vec<InsuranceScoreBand> {
+        insurance_pricing::bands(&env)
+    }
+
+    /// Effective insurance contribution rate (bps) `member` pays, after
+    /// applying their credit score band to the base rate.
+    pub fn get_member_insurance_rate(env: Env, member: Address) -> u32 {
+        insurance_pricing::member_rate_bps(&env, &member)
+    }
+
+    // ─── #1297: Contribution pre-flight ──────────────────────────────────────
+
+    /// Read-only: whether `contribute(member, token, amount)` would succeed
+    /// right now, or the first reason it would be rejected. Mirrors the
+    /// checks in `contribute`, including the token balance needed to cover
+    /// the contribution plus the insurance deduction.
+    pub fn can_contribute(env: Env, member: Address, amount: i128, token: Address) -> ContributeCheck {
+        contribute_check::evaluate(&env, &member, amount, &token)
+    }
+
     pub fn get_insurance_pool(env: Env) -> i128 {
         env.storage()
             .instance()
@@ -992,12 +1048,9 @@ impl AhjoorContract {
             }
         }
 
-        // Calculate insurance auto-deduction if configured
-        let insurance_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey2::InsuranceContributionBps)
-            .unwrap_or(0);
+        // Calculate insurance auto-deduction if configured; #1291: priced by
+        // the contributor's credit score band.
+        let insurance_bps: u32 = insurance_pricing::member_rate_bps(&env, &contributor);
         let insurance_deduction = if insurance_bps > 0 {
             (amount_to_transfer * insurance_bps as i128) / 10_000
         } else {
@@ -4531,6 +4584,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data: None,
             required_quorum,
+            discussion_hash: None,
         };
 
         let mut proposals: Map<u32, Proposal> = env
@@ -4573,6 +4627,7 @@ impl AhjoorContract {
             member,
             current_time,
             deadline,
+            None,
         );
         env.storage()
             .instance()
@@ -4600,6 +4655,7 @@ impl AhjoorContract {
             nominee.clone(),
             voting_duration,
             None,
+            None,
         );
 
         events::emit_no_confidence_proposed(&env, proposal_id, proposer, nominee);
@@ -4624,6 +4680,7 @@ impl AhjoorContract {
             proposer,
             voting_duration,
             Some(new_amount),
+            None,
         )
     }
 
@@ -4656,7 +4713,35 @@ impl AhjoorContract {
             target_member,
             voting_duration,
             execution_data,
+            None,
         );
+    }
+
+    /// #1294: Same as `create_proposal`, but attaches an optional hash of the
+    /// off-chain discussion (e.g. sha256 of a forum thread or doc) so voters
+    /// can verify which discussion the proposal refers to. Returns the id.
+    pub fn create_proposal_with_discussion(
+        env: Env,
+        creator: Address,
+        proposal_type: ProposalType,
+        description: soroban_sdk::String,
+        target_member: Address,
+        voting_duration: u64,
+        execution_data: Option<i128>,
+        discussion_hash: Option<BytesN<32>>,
+    ) -> u32 {
+        internals::check_not_paused(&env);
+        creator.require_auth();
+        Self::create_proposal_internal(
+            &env,
+            creator,
+            proposal_type,
+            description,
+            target_member,
+            voting_duration,
+            execution_data,
+            discussion_hash,
+        )
     }
 
     /// Shared body of `create_proposal` and the typed proposal helpers
@@ -4670,6 +4755,7 @@ impl AhjoorContract {
         target_member: Address,
         voting_duration: u64,
         execution_data: Option<i128>,
+        discussion_hash: Option<BytesN<32>>,
     ) -> u32 {
         let env = env.clone();
         let members: Vec<Address> = env
@@ -4749,6 +4835,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data,
             required_quorum,
+            discussion_hash,
         };
 
         let mut proposals: Map<u32, Proposal> = env
@@ -4782,6 +4869,7 @@ impl AhjoorContract {
             target_member,
             current_time,
             deadline,
+            proposal.discussion_hash.clone(),
         );
 
         env.storage()
@@ -6957,6 +7045,11 @@ impl AhjoorContract {
         proposals.get(proposal_id)
     }
 
+    /// #1294: Off-chain discussion hash attached to a proposal, if any.
+    pub fn get_proposal_discussion_hash(env: Env, proposal_id: u32) -> Option<BytesN<32>> {
+        Self::get_proposal(env, proposal_id).and_then(|p| p.discussion_hash)
+    }
+
     pub fn get_proposal_counter(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -8729,6 +8822,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data: None,
             required_quorum,
+            discussion_hash: None,
         };
         proposals.set(proposal_id, proposal);
         env.storage()
@@ -9909,11 +10003,8 @@ impl AhjoorContract {
             }
         }
 
-        let insurance_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey2::InsuranceContributionBps)
-            .unwrap_or(0);
+        // #1291: priced by the member's credit score band.
+        let insurance_bps: u32 = insurance_pricing::member_rate_bps(&env, &member);
         let insurance_deduction = if insurance_bps > 0 {
             (amount * insurance_bps as i128) / 10_000
         } else {
@@ -13665,6 +13756,7 @@ impl AhjoorContract {
             proposer,
             voting_duration,
             Some(extra_seconds as i128),
+            None,
         )
     }
 
@@ -13692,6 +13784,7 @@ impl AhjoorContract {
             member,
             voting_duration,
             Some(round as i128),
+            None,
         )
     }
 
@@ -14028,4 +14121,5 @@ mod test_upcoming_payouts;
 mod test_member_payout_history;
 mod test_hardship_reduction;
 mod test_late_contributions;
+mod test_issue_1291_1294_1297;
 pub use events::*;

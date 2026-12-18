@@ -110,6 +110,7 @@ pub(crate) fn open_governance_proposal(
         status: ProposalStatus::Pending,
         execution_data: None,
         required_quorum,
+        discussion_hash: None,
     };
 
     let mut proposals: Map<u32, Proposal> = env
@@ -140,6 +141,7 @@ pub(crate) fn open_governance_proposal(
         proposer.clone(),
         current_time,
         deadline,
+        None,
     );
     proposal_id
 }

@@ -396,4 +396,10 @@ pub enum ExtError4 {
     /// The member has no contribution recorded for this round, so no memo can
     /// be attached.
     NoContributionForMemo = 187,
+    // ── Credit-Scored Insurance (#1291) ─────────────────────────────────────────
+    /// Bands are not strictly ascending by `min_score`, too many, or have a zero/oversized
+    /// multiplier.
+    InvalidInsuranceBands = 188,
+    /// Base insurance contribution rate is above 100% (10_000 bps).
+    InvalidInsuranceRate = 189,
 }

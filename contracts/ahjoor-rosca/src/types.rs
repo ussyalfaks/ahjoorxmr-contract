@@ -186,6 +186,9 @@ pub struct Proposal {
     pub status: ProposalStatus,
     pub execution_data: Option<i128>,
     pub required_quorum: u32, // bps (e.g. 5100 = 51%)
+    /// #1294: Optional hash of the off-chain discussion (forum thread, doc,
+    /// IPFS CID digest...) so votes are verifiably linked to it.
+    pub discussion_hash: Option<BytesN<32>>,
 }
 
 /// Storage key classification:
@@ -1325,6 +1328,47 @@ pub enum DataKey6 {
     // ── Pause Registry ───────────────────────────────────────────────────────
     /// Address — global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+
+    // ── Credit-Scored Insurance (#1291) ──────────────────────────────────────
+    /// Vec<InsuranceScoreBand> — credit score bands (ascending `min_score`)
+    /// scaling the base insurance contribution rate per member.
+    InsuranceScoreBands,
+}
+
+/// #1291: Insurance pricing band. Members whose credit score is at least
+/// `min_score` (and below the next band's `min_score`) pay the base insurance
+/// rate scaled by `multiplier_bps` (10_000 = 1x).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InsuranceScoreBand {
+    pub min_score: i128,
+    pub multiplier_bps: u32,
+}
+
+/// #1297: Result of `can_contribute`: `Ok`, or the reason `contribute`
+/// would reject the same call.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContributeCheck {
+    Ok,
+    ContractPaused,
+    GroupCompleted,
+    GroupFrozen,
+    GroupNotYetActive,
+    GroupDissolved,
+    InvalidAmount,
+    ContributionWindowClosed,
+    MemberExited,
+    MemberBanned,
+    NotAMember,
+    CharterNotAcknowledged,
+    AlreadyContributed,
+    TokenNotApproved,
+    TokenNotWhitelisted,
+    ExchangeRateNotSet,
+    ExceedsTokenLimit,
+    InsufficientBalance,
+    ExceedsRemainingContribution,
 }
 
 // ── Cross-Group Member Obligations ────────────────────────────────────────────
