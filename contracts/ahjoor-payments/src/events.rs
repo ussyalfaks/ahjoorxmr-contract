@@ -2288,6 +2288,58 @@ pub fn emit_rolling_reserve_drawn(
     RollingReserveDrawn { merchant, payment_id, token, amount }.publish(e);
 }
 
+/// #1269: Merchant opted in (bps > 0) or out (bps = 0) of refund reserve funding
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributionSet {
+    pub merchant: Address,
+    pub bps: u32,
+}
+
+pub fn emit_reserve_contribution_set(e: &Env, merchant: Address, bps: u32) {
+    ReserveContributionSet { merchant, bps }.publish(e);
+}
+
+/// #1269: Part of a settlement was deposited into the merchant's refund reserve
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributed {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_reserve_contributed(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    token: Address,
+    amount: i128,
+) {
+    ReserveContributed { payment_id, merchant, token, amount }.publish(e);
+}
+
+/// #1269: Refund reserve deposit failed; the settlement continued without it
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributionFailed {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_reserve_contribution_failed(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    token: Address,
+    amount: i128,
+) {
+    ReserveContributionFailed { payment_id, merchant, token, amount }.publish(e);
+}
+
 /// #1051: Merchant refunded a settled payment
 #[contractevent]
 #[derive(Clone, Debug)]
