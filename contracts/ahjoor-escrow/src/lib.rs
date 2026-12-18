@@ -1107,6 +1107,8 @@ pub enum DataKey3 {
     ForceMajeureHold(u32),
     /// Admin-configurable cap (seconds) on the length of a single force-majeure hold.
     MaxForceMajeureHoldSeconds,
+    /// Optional `ahjoor-common` reputation registry that dispute outcomes are reported to.
+    ReputationRegistry,
 }
 
 /// A third party's pre-funded protocol fee for a specific escrow.
@@ -1384,6 +1386,7 @@ mod oracle {
 }
 
 mod events;
+mod reputation;
 
 #[contract]
 pub struct AhjoorEscrowContract;
@@ -3951,6 +3954,15 @@ impl AhjoorEscrowContract {
         // #357: Update inspector reputation score on each ruling
         if let Some(inspector) = escrow.extensions.inspector.clone() {
             Self::record_inspector_ruling(env, &inspector, true);
+        }
+
+        // Report outright verdicts to the reputation registry (best-effort; a
+        // failed report never blocks resolution). A split verdict has no single
+        // winner or loser, so nothing is reported for it.
+        if buyer_percent == 100 {
+            reputation::report_outcome(env, &escrow.buyer, &escrow.seller);
+        } else if buyer_percent == 0 {
+            reputation::report_outcome(env, &escrow.seller, &escrow.buyer);
         }
     }
 
@@ -6546,6 +6558,17 @@ impl AhjoorEscrowContract {
 
     pub fn get_pause_registry(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey3::PauseRegistry)
+    }
+
+    /// Admin: set (or clear) the optional `ahjoor-common` reputation registry.
+    /// Once set, each dispute outcome is reported to it on a best-effort basis.
+    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        reputation::set_registry(&env, &registry);
+    }
+
+    pub fn get_reputation_registry(env: Env) -> Option<Address> {
+        reputation::registry(&env)
     }
 
     pub fn get_pause_reason(env: Env) -> String {
