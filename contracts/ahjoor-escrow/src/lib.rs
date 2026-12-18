@@ -508,6 +508,39 @@ pub struct EscrowFeatureOpts {
     pub funding_deadline_ledgers: Option<u32>,
 }
 
+/// Optional inputs to `quote_escrow_costs`. Each field mirrors the input the
+/// matching call takes; `None` means the cost is not incurred.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCostOptions {
+    /// Per-escrow arbiter fee override in bps. `None` uses the protocol default.
+    pub arbiter_fee_bps: Option<u32>,
+    /// Creation bond the buyer would post (#797).
+    pub creation_bond: Option<i128>,
+    /// Amount the buyer would contribute to the insurance pool.
+    pub insurance_contribution: Option<i128>,
+}
+
+/// Read-only breakdown of the costs of an escrow, matching what creation,
+/// release and dispute verdicts actually charge.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCostQuote {
+    /// Escrowed principal.
+    pub amount: i128,
+    /// Protocol fee deducted from principal on a dispute verdict.
+    pub protocol_fee: i128,
+    /// Arbiter fee deducted from principal on a dispute verdict.
+    pub arbiter_fee: i128,
+    /// Insurance pool contribution, paid via `contribute_to_insurance`.
+    pub insurance_contribution: i128,
+    /// Creation bond held at creation and refunded on release.
+    pub creation_bond: i128,
+    /// Total transferred by the buyer up front:
+    /// `amount + creation_bond + insurance_contribution`.
+    pub total_due_at_creation: i128,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[contracttype]
 pub enum DisputeDefaultWinner {
@@ -4682,6 +4715,73 @@ impl AhjoorEscrowContract {
             .unwrap_or(0);
         let fee_recipient: Option<Address> = env.storage().instance().get(&DataKey::FeeRecipient);
         (fee_bps, fee_recipient)
+    }
+
+    /// Read-only preview of the costs of an escrow of `amount` in `token`.
+    /// Uses the same validation and fee formulas as creation, release and
+    /// dispute verdicts. Protocol and arbiter fees are only deducted from the
+    /// principal on a dispute verdict; they are reported here, not charged up front.
+    pub fn quote_escrow_costs(
+        env: Env,
+        amount: i128,
+        token: Address,
+        options: EscrowCostOptions,
+    ) -> EscrowCostQuote {
+        if amount <= 0 {
+            panic_with_error!(&env, EscrowError::EscrowAmountMustBePositive);
+        }
+        Self::require_token_allowed(&env, &token);
+
+        let protocol_fee_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProtocolFeeBps)
+            .unwrap_or(0);
+        let protocol_fee = (amount * protocol_fee_bps as i128) / 10_000;
+
+        let arbiter_fee_bps = match options.arbiter_fee_bps {
+            Some(fee_bps) => {
+                if fee_bps > MAX_ARBITER_FEE_BPS {
+                    panic_with_error!(&env, EscrowError::ArbiterFeeExceedsMaximum1000Bps);
+                }
+                fee_bps
+            }
+            None => env
+                .storage()
+                .instance()
+                .get(&DataKey::DefaultArbiterFeeBps)
+                .unwrap_or(0),
+        };
+        let arbiter_fee = (amount * arbiter_fee_bps as i128) / 10_000;
+
+        let creation_bond = match options.creation_bond {
+            Some(bond) => {
+                if bond <= 0 {
+                    panic_with_error!(&env, EscrowErrorExt5::CreationBondMustBePositive);
+                }
+                bond
+            }
+            None => 0,
+        };
+
+        let insurance_contribution = match options.insurance_contribution {
+            Some(contribution) => {
+                if contribution <= 0 {
+                    panic_with_error!(&env, EscrowErrorExt::InsuranceContributionMustBePositive);
+                }
+                contribution
+            }
+            None => 0,
+        };
+
+        EscrowCostQuote {
+            amount,
+            protocol_fee,
+            arbiter_fee,
+            insurance_contribution,
+            creation_bond,
+            total_due_at_creation: amount + creation_bond + insurance_contribution,
+        }
     }
 
     /// Sponsor the protocol fee for `escrow_id`. Transfers the expected fee
@@ -11800,3 +11900,6 @@ mod test_revision_requests;
 
 #[cfg(test)]
 mod test_force_majeure_hold;
+
+#[cfg(test)]
+mod test_cost_quote;
