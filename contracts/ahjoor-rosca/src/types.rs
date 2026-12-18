@@ -1,4 +1,6 @@
-use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
+use soroban_sdk::{
+    contracttype, Address, BytesN, Map, String, Symbol, Vec,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[contracttype]
@@ -156,6 +158,8 @@ pub enum ProposalType {
     HardshipReduction = 11,  // One-round contribution reduction covered by the emergency reserve
     /// Vote of no confidence: when passed, `target_member` replaces the admin.
     NoConfidence = 12,
+    /// Change the group's contribution amount from the next cycle onward.
+    ChangeContributionAmount = 13,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,6 +548,39 @@ pub enum DataKey5 {
     // ── Payout Splits (#1123) ─────────────────────────────────────────────────
     /// Vec<(Address, u32)> — member → payout recipients and basis points.
     PayoutSplits(Address),
+
+    // ── Contribution Amount Governance (#1127) ────────────────────────────────
+    /// PendingContributionChange — amount scheduled for a future cycle.
+    PendingContributionChange,
+
+    // ── Payout Escrow Routing (#1124) ─────────────────────────────────────────
+    /// Address — the ahjoor-escrow contract used for payout escrow routing.
+    EscrowContract,
+    /// PayoutEscrowTarget — member → pending escrow target for their payout.
+    PayoutEscrowTarget(Address),
+}
+
+// ── Payout Escrow Routing ─────────────────────────────────────────────────────
+
+/// A member's request to route their next ROSCA payout into an escrow
+/// agreement with `seller` and `arbiter` by `deadline`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutEscrowTarget {
+    pub seller: Address,
+    pub arbiter: Address,
+    pub deadline: u64,
+}
+
+// ── Contribution Amount Governance ───────────────────────────────────────────
+
+/// A governance-approved contribution amount waiting for its target cycle.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingContributionChange {
+    pub amount: i128,
+    pub effective_cycle: u32,
+    pub proposal_id: u32,
 }
 
 // ── Contribution Streak Bonus ─────────────────────────────────────────────────
@@ -1276,6 +1313,18 @@ pub enum DataKey6 {
     /// Address — cross-contract reputation registry that credit score
     /// changes are reported to. Absent = reporting disabled.
     ReputationRegistry,
+
+    // ── Curator Role for Governance ───────────────────────────────────────────
+    /// Map<Address, Curator> — registered curators who can propose without stake.
+    Curators,
+    /// Map<Address, u32> — curator → count of currently open proposals.
+    CuratorOpenProposalCount,
+    /// u32 — default max open proposals per curator (when not set on curator).
+    DefaultCuratorMaxProposals,
+
+    // ── Pause Registry ───────────────────────────────────────────────────────
+    /// Address — global `ahjoor-pause-registry` consulted by `require_not_paused`.
+    PauseRegistry,
 }
 
 // ── Cross-Group Member Obligations ────────────────────────────────────────────
@@ -1361,6 +1410,9 @@ pub struct MemberPayoutEntry {
 /// A member's request to contribute `reduced_amount` instead of their full
 /// contribution for one `round`, with `shortfall` drawn from the emergency
 /// reserve once the `HardshipReduction` proposal is approved.
+/// A member's request to contribute `reduced_amount` instead of their full
+/// contribution for one `round`, with `shortfall` drawn from the emergency
+/// reserve once the `HardshipReduction` proposal is approved.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardshipRequest {
@@ -1371,6 +1423,17 @@ pub struct HardshipRequest {
     pub reduced_amount: i128,
     pub shortfall: i128,
     pub approved: bool,
+}
+
+// ── Curator Role for Governance (#XXXX) ──────────────────────────────────────
+
+/// Curator record: trusted reviewers who can propose without stake.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Curator {
+    pub added_at: u64,
+    pub max_open_proposals: u32,
+    pub is_active: bool,
 }
 
 // ── Admin-Attested Offline (Cash) Contributions ───────────────────────────────

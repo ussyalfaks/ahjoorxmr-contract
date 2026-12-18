@@ -43,8 +43,16 @@ version = "0.1.0"
 name = "ahjoor-escrow"
 version = "0.1.0"
 dependencies = [
+ "ahjoor-common",
  "ahjoor-token-whitelist",
  "proptest",
+ "soroban-sdk",
+]
+
+[[package]]
+name = "ahjoor-pause-registry"
+version = "0.1.0"
+dependencies = [
  "soroban-sdk",
 ]
 
@@ -52,6 +60,7 @@ dependencies = [
 name = "ahjoor-payments"
 version = "0.1.0"
 dependencies = [
+ "ahjoor-common",
  "ahjoor-token-whitelist",
  "proptest",
  "soroban-sdk",
@@ -61,6 +70,7 @@ dependencies = [
 name = "ahjoor-refund"
 version = "0.1.0"
 dependencies = [
+ "ahjoor-common",
  "ahjoor-payments",
  "ahjoor-token-whitelist",
  "proptest",
@@ -71,6 +81,7 @@ dependencies = [
 name = "ahjoor-rosca"
 version = "0.1.0"
 dependencies = [
+ "ahjoor-common",
  "ahjoor-token-whitelist",
  "proptest",
  "soroban-sdk",
@@ -78,6 +89,13 @@ dependencies = [
 
 [[package]]
 name = "ahjoor-token-whitelist"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
+name = "ahjoor-treasury"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
@@ -936,6 +954,7 @@ version = "0.1.0"
 dependencies = [
  "ahjoor-common",
  "ahjoor-escrow",
+ "ahjoor-pause-registry",
  "ahjoor-payments",
  "ahjoor-refund",
  "ahjoor-rosca",
