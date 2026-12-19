@@ -502,4 +502,20 @@ mod tests {
         let s = setup();
         s.client.initialize(&s.admin);
     }
+
+    #[test]
+    fn test_remove_source_clears_weight_and_keeps_other_sources() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &3);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+
+        s.client.remove_source(&s.admin, &s.rosca);
+
+        assert!(!s.client.is_source_allowed(&s.rosca));
+        assert_eq!(s.client.get_source_weight(&s.rosca), None);
+        assert_eq!(s.client.get_source_weight(&s.refund), Some(1));
+        let sources = s.client.get_sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources.get(0).unwrap(), s.refund);
+    }
 }
