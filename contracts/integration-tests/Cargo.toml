@@ -13,11 +13,14 @@ soroban-sdk = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 ahjoor-rosca = { path = "../ahjoor-rosca" }
+ahjoor-treasury = { path = "../ahjoor-treasury" }
 ahjoor-payments = { path = "../ahjoor-payments" }
 ahjoor-refund = { path = "../ahjoor-refund" }
+ahjoor-treasury = { path = "../ahjoor-treasury" }
 ahjoor-escrow = { path = "../ahjoor-escrow" }
 ahjoor-common = { path = "../ahjoor-common" }
 ahjoor-pause-registry = { path = "../ahjoor-pause-registry" }
+ahjoor-treasury = { path = "../ahjoor-treasury" }
 
 [features]
 testutils = []

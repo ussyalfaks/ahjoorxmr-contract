@@ -13,6 +13,7 @@ const CONTRIBUTION: i128 = 100;
 const PAYMENT: i128 = 1_000;
 const ROSCA_WEIGHT: u32 = 2;
 const REFUND_WEIGHT: u32 = 1;
+const PAYMENTS_WEIGHT: u32 = 1;
 
 /// Deploys the reputation registry next to a ROSCA group and the
 /// payments + refund pair, with `user` being both a ROSCA member and a
@@ -93,6 +94,7 @@ impl<'a> TestEnvironment<'a> {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         };
         rosca.init(&admin, &members, &CONTRIBUTION, &token, &3_600, &config, &None);
         rosca.set_reputation_registry(&admin, &Some(registry_id.clone()));
@@ -240,160 +242,70 @@ fn test_removed_source_drops_out_of_combined_score() {
     assert_eq!(rep.combined_score, Some(5_100));
 }
 
-/// Escrow dispute outcomes reported to the registry: a positive signal for the
-/// winner and a negative signal for the loser.
-struct EscrowDisputeEnv<'a> {
-    env: Env,
-    registry: ReputationRegistryContractClient<'a>,
-    escrow: AhjoorEscrowContractClient<'a>,
-    escrow_addr: Address,
-    token: Address,
-    admin: Address,
-    buyer: Address,
-    seller: Address,
-    arbiter: Address,
-}
-
-const ESCROW_AMOUNT: i128 = 1_000;
-const ESCROW_WEIGHT: u32 = 1;
-const WINNER_SCORE: u32 = 7_500;
-const LOSER_SCORE: u32 = 2_500;
-
-impl<'a> EscrowDisputeEnv<'a> {
-    fn setup() -> Self {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let admin = Address::generate(&env);
-        let buyer = Address::generate(&env);
-        let seller = Address::generate(&env);
-        let arbiter = Address::generate(&env);
-
-        let token_admin = Address::generate(&env);
-        let token = env.register_stellar_asset_contract_v2(token_admin).address();
-        let token_admin_client = token::StellarAssetClient::new(&env, &token);
-        token_admin_client.mint(&buyer, &(ESCROW_AMOUNT * 10));
-
-        let registry_id = env.register(ReputationRegistryContract, ());
-        let registry = ReputationRegistryContractClient::new(&env, &registry_id);
-        registry.initialize(&admin);
-
-        let escrow_addr = env.register(AhjoorEscrowContract, ());
-        let escrow = AhjoorEscrowContractClient::new(&env, &escrow_addr);
-        escrow.initialize(&admin);
-        escrow.add_allowed_token(&admin, &token);
-        escrow.set_reputation_registry(&admin, &Some(registry_id));
-
-        // Hold the escrowed funds so the verdict transfer can be paid out.
-        token_admin_client.mint(&escrow_addr, &ESCROW_AMOUNT);
-
-        EscrowDisputeEnv {
-            env,
-            registry,
-            escrow,
-            escrow_addr,
-            token,
-            admin,
-            buyer,
-            seller,
-            arbiter,
-        }
-    }
-
-    /// Opens a dispute on a fresh escrow and resolves it with `buyer_percent`.
-    fn resolve(&self, buyer_percent: u32) -> u32 {
-        let escrow_id = self.escrow.create_escrow(
-            &self.buyer,
-            &self.seller,
-            &self.arbiter,
-            &ESCROW_AMOUNT,
-            &self.token,
-            &(self.env.ledger().timestamp() + 86_400),
-            &None,
-            &Vec::new(&self.env),
-            &false,
-            &0,
-        );
-        self.escrow.dispute_escrow(
-            &self.buyer,
-            &escrow_id,
-            &String::from_str(&self.env, "not as described"),
-            &ESCROW_AMOUNT,
-        );
-        self.escrow.resolve_dispute(
-            &self.arbiter,
-            &escrow_id,
-            &buyer_percent,
-            &BytesN::from_array(&self.env, &[0u8; 32]),
-        );
-        assert!(self.escrow.get_dispute(&escrow_id).resolved);
-        escrow_id
-    }
-}
-
-/// Seller wins outright: the seller gets a positive signal and the buyer a
-/// negative one, and both are reflected in the combined score.
+/// Payments reports the losing party of each resolved dispute. A customer who
+/// loses reports their dispute history; a merchant who loses reports a
+/// chargeback. Repeated losses are reported cumulatively.
 #[test]
-fn test_escrow_dispute_win_and_loss_reported_to_registry() {
-    let t = EscrowDisputeEnv::setup();
+fn test_resolved_disputes_report_losing_party() {
+    let t = TestEnvironment::setup();
+    t.payments
+        .set_reputation_registry(&t.admin, &Some(t.registry.address.clone()));
     t.registry
-        .allow_source(&t.admin, &t.escrow_addr, &ESCROW_WEIGHT);
+        .allow_source(&t.admin, &t.payments.address, &PAYMENTS_WEIGHT);
 
-    t.resolve(0);
+    // Customer loses: the merchant wins the dispute.
+    let pid = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid, &true);
+    assert!(!t.payments.is_disputed(&pid));
 
-    let seller_rep = t.registry.get_reputation(&t.seller);
-    assert_eq!(seller_rep.sources.len(), 1);
-    assert_eq!(seller_rep.sources.get(0).unwrap().source, t.escrow_addr);
-    assert_eq!(seller_rep.sources.get(0).unwrap().raw_score, 1);
-    assert_eq!(seller_rep.combined_score, Some(WINNER_SCORE));
+    let rep = t.registry.get_reputation(&t.user);
+    assert_eq!(rep.sources.len(), 1);
+    let customer_score = rep.sources.get(0).unwrap();
+    assert_eq!(customer_score.source, t.payments.address);
+    assert_eq!(customer_score.raw_score, 1);
+    assert_eq!(customer_score.score, 9_000);
+    assert_eq!(customer_score.weight, PAYMENTS_WEIGHT);
 
-    let buyer_rep = t.registry.get_reputation(&t.buyer);
-    assert_eq!(buyer_rep.sources.len(), 1);
-    assert_eq!(buyer_rep.sources.get(0).unwrap().raw_score, -1);
-    assert_eq!(buyer_rep.combined_score, Some(LOSER_SCORE));
+    // A second loss for the same customer is reported cumulatively.
+    let pid2 = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid2, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid2, &true);
+
+    let rep = t.registry.get_reputation(&t.user);
+    assert_eq!(rep.sources.get(0).unwrap().raw_score, 2);
+    assert_eq!(rep.sources.get(0).unwrap().score, 8_000);
+
+    // Merchant loses: the customer wins, which is a chargeback against the
+    // merchant.
+    let pid3 = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid3, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid3, &false);
+
+    let merchant_rep = t.registry.get_reputation(&t.merchant);
+    assert_eq!(merchant_rep.sources.len(), 1);
+    let chargeback = merchant_rep.sources.get(0).unwrap();
+    assert_eq!(chargeback.source, t.payments.address);
+    assert_eq!(chargeback.raw_score, 1);
+    assert_eq!(chargeback.score, 9_000);
 }
 
-/// Buyer wins outright: roles are reversed.
+/// Resolution succeeds even when the payments contract is not allowlisted in
+/// the registry: the rejected report is ignored and nothing is recorded.
 #[test]
-fn test_escrow_buyer_win_reported_to_registry() {
-    let t = EscrowDisputeEnv::setup();
-    t.registry
-        .allow_source(&t.admin, &t.escrow_addr, &ESCROW_WEIGHT);
+fn test_registry_rejection_does_not_block_dispute_resolution() {
+    let t = TestEnvironment::setup();
+    t.payments
+        .set_reputation_registry(&t.admin, &Some(t.registry.address.clone()));
 
-    t.resolve(100);
+    let pid = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid, &false);
 
-    assert_eq!(
-        t.registry.get_reputation(&t.buyer).combined_score,
-        Some(WINNER_SCORE)
-    );
-    assert_eq!(
-        t.registry.get_reputation(&t.seller).combined_score,
-        Some(LOSER_SCORE)
-    );
-}
-
-/// A split verdict has no single winner or loser, so nothing is reported.
-#[test]
-fn test_escrow_split_verdict_reports_nothing() {
-    let t = EscrowDisputeEnv::setup();
-    t.registry
-        .allow_source(&t.admin, &t.escrow_addr, &ESCROW_WEIGHT);
-
-    t.resolve(50);
-
-    assert_eq!(t.registry.get_signals(&t.buyer).len(), 0);
-    assert_eq!(t.registry.get_signals(&t.seller).len(), 0);
-}
-
-/// An escrow that is not allowlisted cannot write, but the dispute still
-/// resolves and the verdict is still recorded.
-#[test]
-fn test_escrow_report_failure_does_not_block_resolution() {
-    let t = EscrowDisputeEnv::setup();
-
-    let escrow_id = t.resolve(0);
-
-    assert_eq!(t.registry.get_signals(&t.seller).len(), 0);
-    assert_eq!(t.registry.get_signals(&t.buyer).len(), 0);
-    assert_eq!(t.escrow.get_ruling(&escrow_id).unwrap().buyer_percent, 0);
+    assert!(!t.payments.is_disputed(&pid));
+    assert_eq!(t.registry.get_signals(&t.merchant).len(), 0);
 }

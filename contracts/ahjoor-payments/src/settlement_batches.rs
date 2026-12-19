@@ -15,6 +15,28 @@ use soroban_sdk::{contractimpl, contracttype, panic_with_error, Address, Env, Ve
 /// Maximum `limit` accepted by `get_settlement_batches`.
 pub const MAX_SETTLEMENT_BATCH_PAGE_SIZE: u32 = 50;
 
+/// #1267: Maximum width of a `get_merchant_statement` range, in ledgers
+/// (`to_ledger - from_ledger`). 518_400 ≈ 30 days at ~5s/ledger.
+pub const MAX_STATEMENT_WINDOW_LEDGERS: u32 = 518_400;
+
+/// #1267: A merchant's settlement activity for one token over an inclusive
+/// ledger range, derived from the settlement batches recorded in that range.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantStatement {
+    /// Sum of the gross amounts of payments settled in the range.
+    pub payments_received: i128,
+    /// Sum of protocol fees taken on those payments.
+    pub fees: i128,
+    /// Sum of amounts transferred to the merchant's payout address.
+    pub withdrawals: i128,
+    /// Sum of net amounts retained in the rolling reserve. Equals
+    /// `payments_received - fees - withdrawals`.
+    pub reserve_held: i128,
+    /// Number of settlement batches in the range.
+    pub batch_count: u32,
+}
+
 /// Record of one `settle_merchant_payments` call.
 ///
 /// Named `PaymentSettlementBatch` (rather than `SettlementBatch`) because the
@@ -110,10 +132,86 @@ impl AhjoorPaymentsContract {
 
         id
     }
+
+    /// Smallest index `i` in `ids` whose batch settled at ledger `>= target`, or
+    /// `ids.len()`. Batch IDs are appended in settlement order, so `ledger` is
+    /// non-decreasing along the index.
+    fn merchant_batch_lower_bound(env: &Env, ids: &Vec<u32>, target: u64) -> u32 {
+        let (mut lo, mut hi) = (0u32, ids.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let batch: PaymentSettlementBatch = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::SettlementBatch(ids.get(mid).unwrap()))
+                .expect("Settlement batch not found");
+            if (batch.ledger as u64) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
 }
 
 #[contractimpl]
 impl AhjoorPaymentsContract {
+    /// #1267: A merchant's settlement statement for `token` over the inclusive
+    /// ledger range `[from_ledger, to_ledger]`. Built from the settlement batches
+    /// recorded in that range; the range may span at most
+    /// `MAX_STATEMENT_WINDOW_LEDGERS` ledgers.
+    pub fn get_merchant_statement(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        from_ledger: u32,
+        to_ledger: u32,
+    ) -> MerchantStatement {
+        if from_ledger > to_ledger {
+            panic!("InvalidLedgerRange");
+        }
+        if to_ledger - from_ledger > MAX_STATEMENT_WINDOW_LEDGERS {
+            panic!("LedgerRangeTooLarge");
+        }
+
+        let ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MerchantSettlementBatches(merchant))
+            .unwrap_or(Vec::new(&env));
+        let start = Self::merchant_batch_lower_bound(&env, &ids, from_ledger as u64);
+        let end = Self::merchant_batch_lower_bound(&env, &ids, to_ledger as u64 + 1);
+
+        let mut statement = MerchantStatement {
+            payments_received: 0,
+            fees: 0,
+            withdrawals: 0,
+            reserve_held: 0,
+            batch_count: 0,
+        };
+        for i in start..end {
+            let batch: PaymentSettlementBatch = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::SettlementBatch(ids.get(i).unwrap()))
+                .expect("Settlement batch not found");
+            if batch.token != token {
+                continue;
+            }
+            statement.payments_received += batch.gross;
+            statement.fees += batch.fees;
+            statement.withdrawals += batch.net - batch.reserve_held;
+            statement.reserve_held += batch.reserve_held;
+            statement.batch_count += 1;
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        statement
+    }
+
     /// Paginated reconciliation view of a merchant's settlement batches,
     /// oldest first. `start` indexes into the merchant's batch list; a
     /// `start` past the end returns an empty page. `limit` must be between 1
