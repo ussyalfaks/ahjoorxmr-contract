@@ -424,4 +424,17 @@ pub enum ExtError5 {
     AdminRotationGroupStarted = 303,
     /// The rotation order is empty, has duplicates or includes non-members.
     InvalidAdminRotationOrder = 304,
+    // ── Proposal cancellation (#1290) ────────────────────────────────────────
+    /// Only the proposal's creator or the group admin can cancel it.
+    NotProposalCreatorOrAdmin = 305,
+    /// Votes have been cast and the cancellation cutoff has passed.
+    ProposalCancelWindowClosed = 306,
+    // ── Reputation-gated joining (#1292) ─────────────────────────────────────
+    /// The joiner's combined reputation-registry score is below the minimum.
+    CombinedScoreTooLow = 307,
+    /// The reputation registry could not be read and the group denies
+    /// joins when that happens.
+    ReputationRegistryUnavailable = 308,
+    /// The minimum combined score must be within 0..=10_000.
+    InvalidMinCombinedScore = 309,
 }

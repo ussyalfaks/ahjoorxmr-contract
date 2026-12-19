@@ -202,6 +202,9 @@ pub enum ProposalStatus {
     Approved = 1,
     Rejected = 2,
     Executed = 3,
+    /// #1290: Withdrawn by its creator or the admin before voting ended.
+    /// Terminal: it can no longer be voted on or executed.
+    Cancelled = 4,
 }
 
 #[contracttype]

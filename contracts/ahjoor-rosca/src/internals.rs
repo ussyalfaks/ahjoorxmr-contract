@@ -1133,6 +1133,7 @@ pub(crate) fn add_member_internal(env: &Env, new_member: &Address) {
     }
     bans::require_not_banned(env, new_member);
     charter::require_charter_acknowledged(env, new_member);
+    crate::reputation::require_min_combined_score(env, new_member);
     increment_membership_count(env, new_member);
     members.push_back(new_member.clone());
     env.storage().instance().set(&DataKey::Members, &members);
