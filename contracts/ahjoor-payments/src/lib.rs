@@ -1288,6 +1288,49 @@ pub enum DataKey2 {
     RefundContract,
     /// Persistent: installment payment plan
     PaymentPlan(u32),
+    /// Persistent: customer-purchased gift card keyed by its code hash
+    GiftCard(BytesN<32>),
+    /// Persistent: fundraising campaign keyed by its campaign ID
+    Campaign(BytesN<32>),
+    /// Persistent: a backer's outstanding pledge to a campaign
+    CampaignPledge(BytesN<32>, Address),
+}
+
+/// Customer-purchased gift card for a merchant, redeemable by its holder.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GiftCard {
+    /// Merchant whose payments the card can be redeemed against.
+    pub merchant: Address,
+    /// Token the card is denominated in (held by the contract).
+    pub token: Address,
+    /// Customer who bought the card; may reclaim the balance after expiry.
+    pub purchaser: Address,
+    /// Current holder; the only address allowed to transfer or redeem.
+    pub holder: Address,
+    /// Remaining unredeemed balance in token units.
+    pub balance: i128,
+    /// Ledger timestamp after which redemption stops and the purchaser may reclaim.
+    pub expiry: u64,
+}
+
+/// Merchant fundraising campaign. Pledges are held by the contract until the
+/// merchant settles (goal reached) or backers reclaim (goal missed after deadline).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Campaign {
+    /// Merchant that created the campaign and may settle it.
+    pub merchant: Address,
+    /// Token pledged to and paid out by the campaign.
+    pub token: Address,
+    /// Amount that must be pledged for the merchant to settle.
+    pub goal: i128,
+    /// Ledger timestamp after which pledges are closed.
+    pub deadline: u64,
+    /// Total currently pledged and held by the contract.
+    pub raised: i128,
+    /// Set once the merchant has settled; blocks further pledges and reclaims.
+    pub settled: bool,
 }
 
 /// Overflow DataKey3 — split from DataKey2 (50-variant limit).
@@ -4710,6 +4753,362 @@ impl AhjoorPaymentsContract {
             .persistent()
             .get(&DataKey2::Voucher(merchant, code_hash))
             .expect("Voucher not found")
+    }
+
+    /// Customer buys a gift card for `merchant` worth `amount` of `token`.
+    /// The contract holds the funds. The card is identified by `code_hash` and
+    /// starts out held by the purchaser, who can transfer it to another address.
+    /// `expiry` is a ledger timestamp after which the purchaser can reclaim any
+    /// unredeemed balance.
+    pub fn buy_gift_card(
+        env: Env,
+        purchaser: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        code_hash: BytesN<32>,
+        expiry: u64,
+    ) {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        if amount <= 0 {
+            panic!("Gift card amount must be positive");
+        }
+        if expiry <= env.ledger().timestamp() {
+            panic!("Gift card expiry must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Gift card with this code_hash already exists");
+        }
+
+        let client = token::Client::new(&env, &token);
+        client.transfer(&purchaser, &env.current_contract_address(), &amount);
+
+        let card = GiftCard {
+            merchant: merchant.clone(),
+            token,
+            purchaser: purchaser.clone(),
+            holder: purchaser.clone(),
+            balance: amount,
+            expiry,
+        };
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_purchased(&env, code_hash, merchant, purchaser, amount, expiry);
+    }
+
+    /// Current holder transfers the gift card to `new_holder`.
+    pub fn transfer_gift_card(
+        env: Env,
+        holder: Address,
+        code_hash: BytesN<32>,
+        new_holder: Address,
+    ) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can transfer it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+
+        card.holder = new_holder.clone();
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_transferred(&env, code_hash, holder, new_holder);
+    }
+
+    /// Current holder redeems `amount` of the gift card against the card's merchant.
+    /// The amount is paid from the contract to the merchant. Partial redemptions
+    /// reduce the remaining balance.
+    pub fn redeem_gift_card(env: Env, holder: Address, code_hash: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        if amount <= 0 {
+            panic!("Redemption amount must be positive");
+        }
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can redeem it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+        if amount > card.balance {
+            panic!("Redemption amount exceeds gift card balance");
+        }
+
+        card.balance -= amount;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &card.merchant, &amount);
+
+        events::emit_gift_card_redeemed(
+            &env,
+            code_hash,
+            holder,
+            card.merchant.clone(),
+            amount,
+            card.balance,
+        );
+    }
+
+    /// Purchaser reclaims the unredeemed balance of a gift card after its expiry.
+    pub fn reclaim_gift_card(env: Env, purchaser: Address, code_hash: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.purchaser != purchaser {
+            panic!("Only the gift card purchaser can reclaim it");
+        }
+        if env.ledger().timestamp() <= card.expiry {
+            panic!("Gift card has not expired");
+        }
+
+        let amount = card.balance;
+        if amount <= 0 {
+            panic!("Gift card has no remaining balance");
+        }
+
+        card.balance = 0;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &purchaser, &amount);
+
+        events::emit_gift_card_reclaimed(&env, code_hash, purchaser, amount);
+        amount
+    }
+
+    /// Get gift card details by code hash.
+    pub fn get_gift_card(env: Env, code_hash: BytesN<32>) -> GiftCard {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::GiftCard(code_hash))
+            .expect("Gift card not found")
+    }
+
+    /// Merchant opens a fundraising campaign identified by `campaign_id`, raising
+    /// `goal` of `token` by `deadline` (ledger timestamp).
+    pub fn create_campaign(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        campaign_id: BytesN<32>,
+        goal: i128,
+        deadline: u64,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if goal <= 0 {
+            panic!("Campaign goal must be positive");
+        }
+        if deadline <= env.ledger().timestamp() {
+            panic!("Campaign deadline must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Campaign with this id already exists");
+        }
+
+        let campaign = Campaign {
+            merchant: merchant.clone(),
+            token: token.clone(),
+            goal,
+            deadline,
+            raised: 0,
+            settled: false,
+        };
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_created(&env, campaign_id, merchant, token, goal, deadline);
+    }
+
+    /// Backer pledges `amount` to a campaign before its deadline. Funds are held
+    /// by the contract until the merchant settles or the backer reclaims.
+    pub fn pledge_campaign(env: Env, backer: Address, campaign_id: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        if amount <= 0 {
+            panic!("Pledge amount must be positive");
+        }
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if env.ledger().timestamp() > campaign.deadline {
+            panic!("Campaign deadline has passed");
+        }
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&backer, &env.current_contract_address(), &amount);
+
+        campaign.raised += amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let pledged: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&pledge_key, &(pledged + amount));
+        env.storage()
+            .persistent()
+            .extend_ttl(&pledge_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_pledged(&env, campaign_id, backer, amount, campaign.raised);
+    }
+
+    /// Merchant settles a campaign whose goal has been reached, releasing all
+    /// pledged funds to the merchant. Returns the amount paid out.
+    pub fn settle_campaign(env: Env, merchant: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.merchant != merchant {
+            panic!("Only the campaign merchant can settle it");
+        }
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if campaign.raised < campaign.goal {
+            panic!("Campaign goal has not been reached");
+        }
+
+        let amount = campaign.raised;
+        campaign.settled = true;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &merchant, &amount);
+
+        events::emit_campaign_settled(&env, campaign_id, merchant, amount);
+        amount
+    }
+
+    /// Backer reclaims their full pledge after the deadline, if the campaign's
+    /// goal was missed. Returns the amount refunded.
+    pub fn reclaim_campaign_pledge(env: Env, backer: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if env.ledger().timestamp() <= campaign.deadline {
+            panic!("Campaign has not ended");
+        }
+        if campaign.raised >= campaign.goal {
+            panic!("Campaign goal was reached; pledges cannot be reclaimed");
+        }
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let amount: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        if amount <= 0 {
+            panic!("No pledge to reclaim");
+        }
+
+        env.storage().persistent().remove(&pledge_key);
+        campaign.raised -= amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &backer, &amount);
+
+        events::emit_campaign_pledge_reclaimed(&env, campaign_id, backer, amount);
+        amount
+    }
+
+    /// Get campaign details by campaign ID.
+    pub fn get_campaign(env: Env, campaign_id: BytesN<32>) -> Campaign {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::Campaign(campaign_id))
+            .expect("Campaign not found")
+    }
+
+    /// Get a backer's outstanding pledge to a campaign (0 if none).
+    pub fn get_campaign_pledge(env: Env, campaign_id: BytesN<32>, backer: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::CampaignPledge(campaign_id, backer))
+            .unwrap_or(0)
     }
 
     /// Create a payment with an optional voucher code hash for discount.
@@ -13862,6 +14261,9 @@ mod test_notification_keys;
 
 #[cfg(test)]
 mod test_external_id_multisig_voucher;
+mod test_gift_card;
+#[cfg(test)]
+mod test_campaign;
 
 #[cfg(test)]
 mod test_merchant_ban;
