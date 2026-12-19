@@ -382,6 +382,8 @@ pub enum DataKey {
     /// is still readable after the old token is delisted; cleared by
     /// `undeprecate_token` or when the old token is re-added.
     TokenReplacement(Address),
+    /// #1298: Optional `ahjoor-pause-registry` consulted by state-changing calls.
+    PauseRegistry,
 }
 
 /// Storage keys added after `DataKey` reached the contract spec's 50-variant
@@ -550,6 +552,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn add_token(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -592,6 +595,7 @@ impl TokenWhitelistContract {
     /// Reverts before adding any token if the batch is empty, exceeds the
     /// length cap, or contains a token already on the whitelist.
     pub fn batch_add_tokens(env: Env, admin: Address, tokens: Vec<Address>) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -635,6 +639,7 @@ impl TokenWhitelistContract {
     /// other persistent entry, so leaving them costs nothing and avoids an
     /// unbounded sweep over historical buckets here.
     pub fn remove_token(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -655,6 +660,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_risk_tier(env: Env, admin: Address, tier_id: u32, name: soroban_sdk::String, max_single_tx_amount: i128, max_daily_volume: i128) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let limits = TierLimits { name: name.clone(), max_single_tx_amount, max_daily_volume };
@@ -664,6 +670,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn assign_token_tier(env: Env, admin: Address, token: Address, tier_id: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -682,6 +689,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_token_limit_override(env: Env, admin: Address, token: Address, max_single_tx_amount: i128, max_daily_volume: i128) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let limits = TierLimits { name: soroban_sdk::String::from_str(&env, "override"), max_single_tx_amount, max_daily_volume };
@@ -724,6 +732,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_token_metadata(env: Env, admin: Address, token: Address, decimals: u32, symbol: soroban_sdk::String, logo_hash: BytesN<32>, canonical_oracle: Option<Address>) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let md = TokenMetadata { decimals, symbol: symbol.clone(), logo_hash, canonical_oracle };
@@ -740,6 +749,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn update_token_decimals(env: Env, admin: Address, token: Address, decimals: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let mut md: TokenMetadata = env.storage().persistent().get(&DataKey::TokenMetadata(token.clone())).expect("Metadata not set");
@@ -1028,6 +1038,7 @@ impl TokenWhitelistContract {
         sunset_ledger: u32,
         replacement: Option<Address>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if !env.storage().persistent().has(&DataKey::WhitelistMembership(token.clone())) {
@@ -1086,6 +1097,7 @@ impl TokenWhitelistContract {
     /// possible before the sunset ledger; afterwards the token has been
     /// (or will lazily be) delisted and must be re-added. Admin-gated.
     pub fn undeprecate_token(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = DataKey::TokenDeprecation(token.clone());
@@ -1143,6 +1155,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) {
+        Self::require_not_globally_paused(&env);
         current_admin.require_auth();
         Self::require_admin(&env, &current_admin);
         env.storage().instance().set(&DataKey::ProposedAdmin, &new_admin);
@@ -1151,6 +1164,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn accept_admin(env: Env, new_admin: Address) {
+        Self::require_not_globally_paused(&env);
         new_admin.require_auth();
         let proposed_admin: Address = env
             .storage().instance()
@@ -1176,6 +1190,7 @@ impl TokenWhitelistContract {
         suspend_duration_ledgers: u32,
         reason_hash: BytesN<32>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::apply_suspension(
@@ -1197,6 +1212,7 @@ impl TokenWhitelistContract {
         token: Address,
         reason_hash: BytesN<32>,
     ) {
+        Self::require_not_globally_paused(&env);
         guardian.require_auth();
         let stored: Option<Address> = env.storage().instance().get(&DataKey::Guardian);
         if stored != Some(guardian.clone()) {
@@ -1214,6 +1230,7 @@ impl TokenWhitelistContract {
 
     /// Sets (`Some`) or removes (`None`) the emergency guardian. Admin-gated.
     pub fn set_guardian(env: Env, admin: Address, guardian: Option<Address>) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if let Some(g) = &guardian {
@@ -1236,6 +1253,7 @@ impl TokenWhitelistContract {
     /// Sets `max_guardian_suspension_ledgers`: caps (and fixes) the length of
     /// guardian suspensions. 0 disables guardian suspensions. Admin-gated.
     pub fn set_guardian_suspension_cap(env: Env, admin: Address, ledgers: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         env.storage().instance().set(&DataKey::MaxGuardianSuspensionLedgers, &ledgers);
@@ -1451,6 +1469,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn lift_token_suspension(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let maybe_record: Option<SuspensionRecord> = env
@@ -1471,6 +1490,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn extend_token_suspension(env: Env, admin: Address, token: Address, additional_ledgers: u32) -> Result<(), Error> {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let maybe_record: Option<SuspensionRecord> = env
@@ -1552,6 +1572,7 @@ impl TokenWhitelistContract {
         token: Address,
         expiry_ledger: Option<u32>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = DataKey::ContractTokenAllowlist(contract_id.clone(), token.clone());
@@ -1565,6 +1586,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn remove_contract_token(env: Env, admin: Address, contract_id: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = DataKey::ContractTokenAllowlist(contract_id.clone(), token.clone());
@@ -1580,6 +1602,7 @@ impl TokenWhitelistContract {
         env: Env,
         entries: Vec<(Address, Address)>,
     ) {
+        Self::require_not_globally_paused(&env);
         let current_ledger = env.ledger().sequence();
         for (contract_id, token) in entries.iter() {
             let key = DataKey::ContractTokenAllowlist(contract_id.clone(), token.clone());
@@ -1630,6 +1653,7 @@ impl TokenWhitelistContract {
     /// (e.g. auto_release_expired). Permanent entries (None expiry) never
     /// expire and are not eligible for cleanup.
     pub fn cleanup_expired_contract_token(env: Env, contract_id: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         let key = DataKey::ContractTokenAllowlist(contract_id.clone(), token.clone());
         let stored: Option<u32> = env
             .storage().persistent()
@@ -1666,6 +1690,7 @@ impl TokenWhitelistContract {
         period_ledgers: u32,
         max_per_transaction: Option<i128>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if !env.storage().persistent().has(&DataKey::WhitelistMembership(token.clone())) {
@@ -1695,6 +1720,7 @@ impl TokenWhitelistContract {
         period_ledgers: u32,
         max_per_transaction: Option<i128>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if max_volume_per_period <= 0 { panic!("max_volume_per_period must be positive"); }
@@ -1714,6 +1740,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn remove_token_quota(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if !env.storage().persistent().has(&DataKey::TokenQuota(token.clone())) {
@@ -1727,6 +1754,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn record_token_volume(env: Env, token: Address, amount: i128) -> Result<(), Error> {
+        Self::require_not_globally_paused(&env);
         if amount <= 0 { panic!("amount must be positive"); }
         let Some(quota) = env.storage().persistent().get::<_, TokenQuota>(&DataKey::TokenQuota(token.clone())) else {
             return Ok(());
@@ -2212,6 +2240,7 @@ impl TokenWhitelistContract {
     /// `approve_whitelist_change`. The guardian keeps its suspend-only power
     /// and may not be a signer.
     pub fn init_multisig(env: Env, admin: Address, signers: Vec<Address>, threshold: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if env.storage().instance().has(&DataKey::MultisigConfig) {
@@ -2252,6 +2281,7 @@ impl TokenWhitelistContract {
     /// approval is counted immediately; the change executes as soon as
     /// `threshold` distinct signers have approved.
     pub fn propose_whitelist_change(env: Env, signer: Address, action: MultisigAction) -> u32 {
+        Self::require_not_globally_paused(&env);
         signer.require_auth();
         Self::require_multisig_signer(&env, &signer);
         let id: u32 = env
@@ -2277,6 +2307,7 @@ impl TokenWhitelistContract {
 
     /// A signer approves a pending proposal; executes once threshold is met.
     pub fn approve_whitelist_change(env: Env, signer: Address, proposal_id: u32) {
+        Self::require_not_globally_paused(&env);
         signer.require_auth();
         Self::require_multisig_signer(&env, &signer);
         let mut proposal: MultisigProposal = env
@@ -2350,6 +2381,7 @@ impl TokenWhitelistContract {
     /// with at most `max_slippage_bps` slippage. Admin-gated; re-calling
     /// updates the slippage cap.
     pub fn allow_swap_pair(env: Env, admin: Address, a: Address, b: Address, max_slippage_bps: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if a == b {
@@ -2372,6 +2404,7 @@ impl TokenWhitelistContract {
 
     /// Remove a pair from the swap allowlist. Admin-gated.
     pub fn disallow_swap_pair(env: Env, admin: Address, a: Address, b: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = Self::swap_pair_key(&a, &b);
@@ -2405,6 +2438,40 @@ impl TokenWhitelistContract {
         }
     }
 
+    // ==================== PAUSE REGISTRY (#1298) ====================
+
+    /// Admin: set (or clear with `None`) the protocol-wide `ahjoor-pause-registry`.
+    /// While the registry reports a global pause, every state-changing function
+    /// fails with `ProtocolPaused`; read-only checks keep working. This setter is
+    /// deliberately exempt so the admin can detach a misbehaving registry.
+    pub fn set_pause_registry(env: Env, admin: Address, registry: Option<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        match registry {
+            Some(r) => env.storage().instance().set(&DataKey::PauseRegistry, &r),
+            None => env.storage().instance().remove(&DataKey::PauseRegistry),
+        }
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_pause_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PauseRegistry)
+    }
+
+    /// `true` while the configured pause registry reports a global pause.
+    pub fn is_globally_paused(env: Env) -> bool {
+        ahjoor_common::pause_registry::is_globally_paused(
+            &env,
+            env.storage().instance().get(&DataKey::PauseRegistry),
+        )
+    }
+
+    fn require_not_globally_paused(env: &Env) {
+        if Self::is_globally_paused(env.clone()) {
+            panic_with_error!(env, Error::ProtocolPaused);
+        }
+    }
+
     fn require_admin(env: &Env, caller: &Address) {
         let admin: Address = env
             .storage().instance()
@@ -2416,6 +2483,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_governance_token(env: Env, admin: Address, governance_token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         env.storage().instance().set(&DataKey::GovernanceToken, &governance_token);
@@ -2423,6 +2491,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_min_proposal_stake(env: Env, admin: Address, min_stake: i128) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if min_stake <= 0 { panic!("min_stake must be positive"); }
@@ -2431,6 +2500,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_voting_window_ledgers(env: Env, admin: Address, ledgers: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if ledgers == 0 { panic!("ledgers must be positive"); }
@@ -2439,6 +2509,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_enactment_delay_ledgers(env: Env, admin: Address, ledgers: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if ledgers == 0 { panic!("ledgers must be positive"); }
@@ -2466,6 +2537,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn set_quorum_bps(env: Env, admin: Address, quorum_bps: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if quorum_bps > 10_000 { panic!("quorum_bps cannot exceed 10000"); }
@@ -2513,6 +2585,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn propose_token_listing(env: Env, proposer: Address, token: Address, rationale_hash: BytesN<32>) -> u32 {
+        Self::require_not_globally_paused(&env);
         proposer.require_auth();
         let governance_token: Address = env
             .storage().instance()
@@ -2637,6 +2710,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn vote_listing(env: Env, voter: Address, proposal_id: u32, approve: bool, weight: i128) {
+        Self::require_not_globally_paused(&env);
         voter.require_auth();
         if weight <= 0 { panic!("weight must be positive"); }
         let snapshot_key = DataKey::VoteWeightSnapshot(proposal_id, voter.clone());
@@ -2685,6 +2759,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn finalise_listing_proposal(env: Env, proposal_id: u32) {
+        Self::require_not_globally_paused(&env);
         let mut proposal: ListingProposal = env
             .storage().persistent()
             .get(&DataKey::ListingProposal(proposal_id))
@@ -2718,6 +2793,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn enact_listing(env: Env, proposal_id: u32) {
+        Self::require_not_globally_paused(&env);
         let mut proposal: ListingProposal = env
             .storage().persistent()
             .get(&DataKey::ListingProposal(proposal_id))
@@ -2746,6 +2822,7 @@ impl TokenWhitelistContract {
     }
 
     pub fn veto_listing_proposal(env: Env, admin: Address, proposal_id: u32, reason_hash: BytesN<32>) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let mut proposal: ListingProposal = env
@@ -2793,6 +2870,7 @@ impl TokenWhitelistContract {
     /// skip `MinProposalStake` but still go through voting, finalisation and
     /// enactment like any other proposal. Admin-gated.
     pub fn add_curator(env: Env, admin: Address, curator: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = DataKey::Curator(curator.clone());
@@ -2808,6 +2886,7 @@ impl TokenWhitelistContract {
     /// Remove `curator`. Their already-open proposals keep running through
     /// voting; new proposals from them need the normal stake. Admin-gated.
     pub fn remove_curator(env: Env, admin: Address, curator: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         let key = DataKey::Curator(curator.clone());
@@ -2826,6 +2905,7 @@ impl TokenWhitelistContract {
     /// Set how many stake-free proposals a curator may have open at once.
     /// Admin-gated; `max` must be at least 1.
     pub fn set_curator_max_open_proposals(env: Env, admin: Address, max: u32) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         if max == 0 {
@@ -2883,6 +2963,7 @@ impl TokenWhitelistContract {
         removal_delay_ledgers: u32,
         reason_hash: BytesN<32>,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -2920,6 +3001,7 @@ impl TokenWhitelistContract {
 
     /// Cancel a scheduled token removal before it becomes active. Admin-gated.
     pub fn cancel_token_removal(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         
@@ -2943,6 +3025,7 @@ impl TokenWhitelistContract {
     /// Execute a scheduled token removal once the timelock has expired.
     /// Permissionless: anyone can call this after the removal_ledger is reached.
     pub fn execute_token_removal(env: Env, token: Address) {
+        Self::require_not_globally_paused(&env);
         let removal_key = DataKey::TokenRemovalRequest(token.clone());
         let removal_request: TokenRemovalRequest = env
             .storage().persistent()
@@ -2980,6 +3063,7 @@ impl TokenWhitelistContract {
         token: Address,
         category: TokenCategory,
     ) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         
@@ -3018,6 +3102,7 @@ impl TokenWhitelistContract {
 
     /// Remove category assignment from a token. Admin-gated.
     pub fn remove_token_category(env: Env, admin: Address, token: Address) {
+        Self::require_not_globally_paused(&env);
         admin.require_auth();
         Self::require_admin(&env, &admin);
         
