@@ -364,6 +364,8 @@ pub enum ExtError2 {
     DeductionsExceedDeposit = 122,
     /// #1167: caller is not the contract admin.
     NotAdmin = 123,
+    /// Reusable payment request: this payment would exceed its total amount cap.
+    PaymentRequestCapExceeded = 124,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -666,7 +668,7 @@ pub struct PaymentRequest {
     pub metadata: Option<Map<String, String>>,
 }
 
-/// Reusable merchant payment link with an optional use limit and expiry.
+/// Reusable merchant payment link with an optional use limit, total amount cap and expiry.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReusablePaymentRequest {
@@ -678,6 +680,12 @@ pub struct ReusablePaymentRequest {
     pub uses: u32,
     pub expires_at: Option<u64>,
     pub active: bool,
+    /// Optional cap on the sum of all payments collected through this link.
+    pub max_total_amount: Option<i128>,
+    /// Sum of amounts of all payments created through this link.
+    pub total_collected: i128,
+    /// `max_total_amount - total_collected`, or None when no cap is set.
+    pub remaining_total_amount: Option<i128>,
 }
 
 /// Consent record for zero-amount agreement signing (#307)
@@ -1664,6 +1672,7 @@ impl AhjoorPaymentsContract {
         amount: i128,
         max_uses: Option<u32>,
         expires_at: Option<u64>,
+        max_total_amount: Option<i128>,
     ) -> u32 {
         Self::require_not_paused(&env);
         merchant.require_auth();
@@ -1672,6 +1681,10 @@ impl AhjoorPaymentsContract {
             panic!("Payment amount must be positive");
         }
         if max_uses == Some(0) {
+            panic_with_error!(&env, ExtError::InvalidAmount);
+        }
+        // The cap must be able to admit at least one payment of `amount`.
+        if max_total_amount.is_some_and(|cap| cap < amount) {
             panic_with_error!(&env, ExtError::InvalidAmount);
         }
         if expires_at.is_some_and(|expiry| expiry <= env.ledger().timestamp()) {
@@ -1702,6 +1715,9 @@ impl AhjoorPaymentsContract {
             uses: 0,
             expires_at,
             active: true,
+            max_total_amount,
+            total_collected: 0,
+            remaining_total_amount: max_total_amount,
         };
         let key = DataKey3::PaymentRequest(request_id);
         env.storage().persistent().set(&key, &request);
@@ -1741,6 +1757,20 @@ impl AhjoorPaymentsContract {
         }
         if request.max_uses.is_some_and(|max_uses| request.uses >= max_uses) {
             panic_with_error!(&env, ExtError::PaymentRequestExhausted);
+        }
+        if let Some(max_total) = request.max_total_amount {
+            // `total_collected` never exceeds `max_total`, so this subtraction cannot overflow.
+            let remaining = max_total - request.total_collected;
+            if request.amount > remaining {
+                panic_with_error!(&env, ExtError2::PaymentRequestCapExceeded);
+            }
+            request.total_collected += request.amount;
+            request.remaining_total_amount = Some(remaining - request.amount);
+        } else {
+            request.total_collected = request
+                .total_collected
+                .checked_add(request.amount)
+                .expect("Payment request total overflow");
         }
 
         request.uses = request
@@ -7420,6 +7450,96 @@ impl AhjoorPaymentsContract {
 
         events::emit_bulk_expire_completed(&env, expired_count, refund_total);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        skipped
+    }
+
+    /// Merchant cancels a batch of its own pending payments (#1273).
+    /// Cap: the admin-configured max batch size (`set_max_batch_size`).
+    /// Each cancelled payment is refunded in full to its customer and emits
+    /// PaymentCancelledByMerchant and PaymentStatusChanged.
+    /// IDs that are unknown or no longer Pending are skipped and returned.
+    /// A payment belonging to another merchant aborts the whole call.
+    pub fn merchant_bulk_cancel_pending(
+        env: Env,
+        merchant: Address,
+        payment_ids: Vec<u32>,
+    ) -> Vec<u32> {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let batch_len = payment_ids.len();
+        if batch_len == 0 {
+            panic!("Batch cannot be empty");
+        }
+        let max_batch_size: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxBatchSize)
+            .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+        if batch_len > max_batch_size {
+            panic!("Batch size exceeds maximum allowed");
+        }
+
+        let mut skipped: Vec<u32> = Vec::new(&env);
+        for payment_id in payment_ids.iter() {
+            let Some(mut payment) = env
+                .storage()
+                .persistent()
+                .get::<_, Payment>(&DataKey::Payment(payment_id))
+            else {
+                skipped.push_back(payment_id);
+                continue;
+            };
+
+            if payment.merchant != merchant {
+                panic!("Only the payment merchant can cancel");
+            }
+            if payment.status != PaymentStatus::Pending {
+                skipped.push_back(payment_id);
+                continue;
+            }
+
+            let refund_amount = payment.amount - payment.refunded_amount;
+            if refund_amount > 0 {
+                let token_client = token::Client::new(&env, &payment.token);
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &payment.customer,
+                    &refund_amount,
+                );
+            }
+
+            let old_status = payment.status;
+            payment.status = PaymentStatus::Refunded;
+            payment.refunded_amount = payment.amount;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id), &payment);
+            env.storage().persistent().extend_ttl(
+                &DataKey::Payment(payment_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+
+            Self::inc_global_refunded(&env, &payment.token, refund_amount);
+            Self::inc_merchant_refunded(&env, &merchant, &payment.token, refund_amount);
+            events::emit_payment_cancelled_by_merchant(
+                &env,
+                payment_id,
+                payment.customer.clone(),
+                refund_amount,
+            );
+            events::emit_payment_status_changed(
+                &env,
+                payment_id,
+                old_status,
+                PaymentStatus::Refunded,
+            );
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         skipped
     }
 

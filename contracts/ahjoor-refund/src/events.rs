@@ -675,6 +675,42 @@ pub struct RefundApprovedByReasonRule {
     pub amount: i128,
 }
 
+/// Event: Merchant set the required evidence count for a reason code (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RequiredEvidenceSet {
+    pub merchant: Address,
+    pub reason_code: u32,
+    pub count: u32,
+}
+
+/// Event: Customer submitted evidence for their refund (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct CustomerEvidenceSubmitted {
+    pub refund_id: u32,
+    pub customer: Address,
+    pub count: u32,
+}
+
+pub fn emit_required_evidence_set(e: &Env, merchant: Address, reason_code: u32, count: u32) {
+    RequiredEvidenceSet {
+        merchant,
+        reason_code,
+        count,
+    }
+    .publish(e);
+}
+
+pub fn emit_customer_evidence_submitted(e: &Env, refund_id: u32, customer: Address, count: u32) {
+    CustomerEvidenceSubmitted {
+        refund_id,
+        customer,
+        count,
+    }
+    .publish(e);
+}
+
 pub fn emit_reason_auto_approve_set(e: &Env, merchant: Address, reason_code: u32, max_amount: i128) {
     ReasonAutoApproveSet {
         merchant,
@@ -1392,6 +1428,45 @@ pub fn emit_restocking_fee_set(e: &Env, merchant: Address, reason_code: Option<u
         merchant,
         reason_code,
         fee_bps,
+    }
+    .publish(e);
+}
+
+/// Event: Merchant recorded the shipping amount charged on a payment
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PaymentShippingSet {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub shipping_amount: i128,
+}
+
+pub fn emit_payment_shipping_set(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    shipping_amount: i128,
+) {
+    PaymentShippingSet {
+        payment_id,
+        merchant,
+        shipping_amount,
+    }
+    .publish(e);
+}
+
+/// Event: Merchant set whether shipping on its payments is non-refundable
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ShippingNonRefundableSet {
+    pub merchant: Address,
+    pub non_refundable: bool,
+}
+
+pub fn emit_shipping_non_refundable_set(e: &Env, merchant: Address, non_refundable: bool) {
+    ShippingNonRefundableSet {
+        merchant,
+        non_refundable,
     }
     .publish(e);
 }
