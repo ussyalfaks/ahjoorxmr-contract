@@ -450,7 +450,7 @@ impl ReputationRegistryContract {
 #[cfg(all(test, feature = "contract"))]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
 
     struct Setup {
         env: Env,
@@ -514,6 +514,43 @@ mod tests {
         assert_eq!(signals.len(), 1);
         assert_eq!(signals.get(0).unwrap().raw_score, -20);
         assert_eq!(s.client.get_reputation(&s.user).combined_score, Some(4_800));
+    }
+
+    #[test]
+    fn test_updated_ledger_tracks_latest_report() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+
+        s.env.ledger().with_mut(|l| l.sequence_number = 100);
+        s.client.report_signal(&s.rosca, &s.user, &10, &6_000);
+        assert_eq!(s.client.get_signals(&s.user).get(0).unwrap().updated_ledger, 100);
+
+        // A newer report resets the signal's age.
+        s.env.ledger().with_mut(|l| l.sequence_number = 500);
+        s.client.report_signal(&s.rosca, &s.user, &10, &6_000);
+        assert_eq!(s.client.get_signals(&s.user).get(0).unwrap().updated_ledger, 500);
+        let rep = s.client.get_reputation(&s.user);
+        assert_eq!(rep.sources.get(0).unwrap().updated_ledger, 500);
+    }
+
+    #[test]
+    fn test_source_correction_leaves_other_sources_unchanged() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+        s.client.report_signal(&s.rosca, &s.user, &0, &2_000);
+        s.client.report_signal(&s.refund, &s.user, &7, &8_000);
+
+        // The reporting source corrects its own signal.
+        s.client.report_signal(&s.rosca, &s.user, &0, &6_000);
+
+        let signals = s.client.get_signals(&s.user);
+        assert_eq!(signals.len(), 2);
+        let other = signals.get(1).unwrap();
+        assert_eq!(other.source, s.refund);
+        assert_eq!(other.raw_score, 7);
+        assert_eq!(other.score, 8_000);
+        assert_eq!(s.client.get_reputation(&s.user).combined_score, Some(7_000));
     }
 
     #[test]
