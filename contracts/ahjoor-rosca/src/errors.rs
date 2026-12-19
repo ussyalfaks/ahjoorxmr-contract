@@ -406,3 +406,22 @@ pub enum ExtError4 {
     /// The admin commission exceeds the protocol maximum.
     AdminCommissionExceedsMaximum = 193,
 }
+
+/// Extension error codes 300+ — proposal spam controls and admin rotation.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtError5 {
+    // ── Proposal limits (#1295) ──────────────────────────────────────────────
+    /// The creator already has the maximum number of open proposals.
+    TooManyOpenProposals = 300,
+    // ── Proposal deposit (#1296) ─────────────────────────────────────────────
+    /// The proposal deposit must not be negative.
+    InvalidProposalDeposit = 301,
+    // ── Admin rotation (#1293) ───────────────────────────────────────────────
+    /// Admin rotation is already enabled for this group.
+    AdminRotationAlreadyEnabled = 302,
+    /// Admin rotation can only be enabled before the group has started.
+    AdminRotationGroupStarted = 303,
+    /// The rotation order is empty, has duplicates or includes non-members.
+    InvalidAdminRotationOrder = 304,
+}

@@ -818,6 +818,8 @@ pub(crate) fn reset_round_state(env: &Env, current_round: u32) {
         }
         // Apply any governance-approved contribution amount for this cycle.
         contribution_amount::apply_pending(env, cycle_number, new_round);
+        // Hand the admin role to the next eligible member, if opted in.
+        crate::admin_rotation::on_cycle_start(env, cycle_number);
         let members: Vec<Address> = env
             .storage()
             .instance()
