@@ -675,6 +675,42 @@ pub struct RefundApprovedByReasonRule {
     pub amount: i128,
 }
 
+/// Event: Merchant set the required evidence count for a reason code (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RequiredEvidenceSet {
+    pub merchant: Address,
+    pub reason_code: u32,
+    pub count: u32,
+}
+
+/// Event: Customer submitted evidence for their refund (#1277)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct CustomerEvidenceSubmitted {
+    pub refund_id: u32,
+    pub customer: Address,
+    pub count: u32,
+}
+
+pub fn emit_required_evidence_set(e: &Env, merchant: Address, reason_code: u32, count: u32) {
+    RequiredEvidenceSet {
+        merchant,
+        reason_code,
+        count,
+    }
+    .publish(e);
+}
+
+pub fn emit_customer_evidence_submitted(e: &Env, refund_id: u32, customer: Address, count: u32) {
+    CustomerEvidenceSubmitted {
+        refund_id,
+        customer,
+        count,
+    }
+    .publish(e);
+}
+
 pub fn emit_reason_auto_approve_set(e: &Env, merchant: Address, reason_code: u32, max_amount: i128) {
     ReasonAutoApproveSet {
         merchant,
@@ -1103,6 +1139,64 @@ pub fn emit_store_credit_redeemed(
     .publish(e);
 }
 
+/// Event: Expired store credit converted into a token refund from the merchant reserve (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConverted {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub amount: i128,
+    pub remaining_reserve: i128,
+}
+
+pub fn emit_store_credit_converted(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    amount: i128,
+    remaining_reserve: i128,
+) {
+    StoreCreditConverted {
+        refund_id,
+        merchant,
+        customer,
+        amount,
+        remaining_reserve,
+    }
+    .publish(e);
+}
+
+/// Event: Store-credit conversion deferred because the available reserve cannot cover it (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConversionDeferred {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub required: i128,
+    pub available_reserve: i128,
+}
+
+pub fn emit_store_credit_conversion_deferred(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    required: i128,
+    available_reserve: i128,
+) {
+    StoreCreditConversionDeferred {
+        refund_id,
+        merchant,
+        customer,
+        required,
+        available_reserve,
+    }
+    .publish(e);
+}
+
 // ─── Feature: Escalating Mediation Timeline ──────────────────────────────────
 
 #[contractevent]
@@ -1338,6 +1432,45 @@ pub fn emit_restocking_fee_set(e: &Env, merchant: Address, reason_code: Option<u
     .publish(e);
 }
 
+/// Event: Merchant recorded the shipping amount charged on a payment
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PaymentShippingSet {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub shipping_amount: i128,
+}
+
+pub fn emit_payment_shipping_set(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    shipping_amount: i128,
+) {
+    PaymentShippingSet {
+        payment_id,
+        merchant,
+        shipping_amount,
+    }
+    .publish(e);
+}
+
+/// Event: Merchant set whether shipping on its payments is non-refundable
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ShippingNonRefundableSet {
+    pub merchant: Address,
+    pub non_refundable: bool,
+}
+
+pub fn emit_shipping_non_refundable_set(e: &Env, merchant: Address, non_refundable: bool) {
+    ShippingNonRefundableSet {
+        merchant,
+        non_refundable,
+    }
+    .publish(e);
+}
+
 /// Event: Restocking fee deducted from an approved refund
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -1528,6 +1661,31 @@ pub fn emit_delegate_limit_set(
         merchant,
         delegate,
         max_approve_amount,
+    }
+    .publish(e);
+}
+
+// --- #1283: Per-delegate rolling daily approval cap ---
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct DelegateDailyCapSet {
+    pub merchant: Address,
+    pub delegate: Address,
+    /// None = the daily cap was cleared.
+    pub daily_cap: Option<i128>,
+}
+
+pub fn emit_delegate_daily_cap_set(
+    e: &Env,
+    merchant: Address,
+    delegate: Address,
+    daily_cap: Option<i128>,
+) {
+    DelegateDailyCapSet {
+        merchant,
+        delegate,
+        daily_cap,
     }
     .publish(e);
 }
@@ -1745,4 +1903,61 @@ pub fn emit_refund_swap_failed(
     reason: Symbol,
 ) {
     RefundSwapFailed { refund_id, token, preferred_token, amount, reason }.publish(e);
+}
+
+// --- #1284: Multisig approval for large refunds ---
+
+/// Event: Merchant set or replaced its refund multisig policy
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundMultisigPolicySet {
+    pub merchant: Address,
+    pub amount_threshold: i128,
+    pub threshold: u32,
+    pub approver_count: u32,
+}
+
+/// Event: Merchant removed its refund multisig policy
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundMultisigPolicyRemoved {
+    pub merchant: Address,
+}
+
+/// Event: An approver's approval was recorded for a pending large refund
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundApprovalRecorded {
+    pub refund_id: u32,
+    pub approver: Address,
+    pub approvals: u32,
+}
+
+pub fn emit_refund_multisig_policy_set(
+    e: &Env,
+    merchant: Address,
+    amount_threshold: i128,
+    threshold: u32,
+    approver_count: u32,
+) {
+    RefundMultisigPolicySet {
+        merchant,
+        amount_threshold,
+        threshold,
+        approver_count,
+    }
+    .publish(e);
+}
+
+pub fn emit_refund_multisig_policy_removed(e: &Env, merchant: Address) {
+    RefundMultisigPolicyRemoved { merchant }.publish(e);
+}
+
+pub fn emit_refund_approval_recorded(e: &Env, refund_id: u32, approver: Address, approvals: u32) {
+    RefundApprovalRecorded {
+        refund_id,
+        approver,
+        approvals,
+    }
+    .publish(e);
 }

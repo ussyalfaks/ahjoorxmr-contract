@@ -395,6 +395,23 @@ pub struct FeeCollected {
     pub fee_recipient: Address,
 }
 
+/// Event: Admin commission paid out of a round payout
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdminCommissionPaid {
+    pub round: u32,
+    pub amount: i128,
+    pub admin: Address,
+}
+
+/// Event: Admin commission rate changed by a passed governance proposal
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdminCommissionUpdated {
+    pub old_bps: u32,
+    pub new_bps: u32,
+}
+
 /// Event: Partial contribution received (installment payment)
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -901,6 +918,14 @@ pub fn emit_fee_collected(e: &Env, round: u32, fee_amount: i128, fee_recipient: 
         fee_recipient,
     }
     .publish(e);
+}
+
+pub fn emit_admin_commission_paid(e: &Env, round: u32, amount: i128, admin: Address) {
+    AdminCommissionPaid { round, amount, admin }.publish(e);
+}
+
+pub fn emit_admin_commission_updated(e: &Env, old_bps: u32, new_bps: u32) {
+    AdminCommissionUpdated { old_bps, new_bps }.publish(e);
 }
 
 pub fn emit_partial_contribution(e: &Env, member: Address, round: u32, amount: i128, remaining: i128) {

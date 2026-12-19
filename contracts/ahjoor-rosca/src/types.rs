@@ -66,6 +66,10 @@ pub struct RoscaConfig {
     pub reserve_enabled: bool,
     /// Surcharge percentage (bps) on each contribution routed to emergency reserve (#313)
     pub reserve_contribution_bps: u32,
+    /// Admin commission in basis points, deducted from each round payout and
+    /// paid to the admin. Capped at `MAX_ADMIN_COMMISSION_BPS`. 0 = none.
+    /// Changed after creation only through a `ChangeAdminCommission` proposal.
+    pub admin_commission_bps: u32,
 }
 
 #[contracttype]
@@ -138,6 +142,29 @@ pub struct MemberStatus {
     pub claimable_rewards: i128,
 }
 
+/// A member's cumulative cash position across all cycles, in the group's
+/// base token. Returned by `get_member_net_position`.
+///
+/// `net = received + bonuses - contributed - penalties`. Outstanding loan
+/// principal is reported separately and is not part of `net`: a disbursed
+/// loan adds cash and an equal liability, and repayment removes both. The
+/// member's token balance change therefore equals `net + outstanding_loans`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberNetPosition {
+    /// Lifetime base-token contributions.
+    pub contributed: i128,
+    /// Sum of payouts credited to the member (member payout history).
+    pub received: i128,
+    /// Penalties charged and not waived.
+    pub penalties: i128,
+    /// Member reward claims plus streak bonuses claimed.
+    pub bonuses: i128,
+    /// Principal still owed on the member's emergency loan.
+    pub outstanding_loans: i128,
+    pub net: i128,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[contracttype]
 pub enum ProposalType {
@@ -160,6 +187,12 @@ pub enum ProposalType {
     NoConfidence = 12,
     /// Change the group's contribution amount from the next cycle onward.
     ChangeContributionAmount = 13,
+    /// Change the round duration (seconds) from the next round onward.
+    /// `execution_data` carries the new duration, bounded by `set_round_duration_bounds`.
+    ChangeRoundDuration = 14,
+    /// Change the admin commission (bps) from the next payout onward.
+    /// `execution_data` carries the new rate, bounded by `MAX_ADMIN_COMMISSION_BPS`.
+    ChangeAdminCommission = 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +202,9 @@ pub enum ProposalStatus {
     Approved = 1,
     Rejected = 2,
     Executed = 3,
+    /// #1290: Withdrawn by its creator or the admin before voting ended.
+    /// Terminal: it can no longer be voted on or executed.
+    Cancelled = 4,
 }
 
 #[contracttype]
@@ -1317,6 +1353,11 @@ pub enum DataKey6 {
     /// changes are reported to. Absent = reporting disabled.
     ReputationRegistry,
 
+    // ── KYC Attestation ──────────────────────────────────────────────────────
+    /// Address — KYC attestation issuer that must attest a member before they
+    /// can join. Absent = no KYC requirement.
+    KycIssuer,
+
     // ── Curator Role for Governance ───────────────────────────────────────────
     /// Map<Address, Curator> — registered curators who can propose without stake.
     Curators,
@@ -1329,46 +1370,15 @@ pub enum DataKey6 {
     /// Address — global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
 
-    // ── Credit-Scored Insurance (#1291) ──────────────────────────────────────
-    /// Vec<InsuranceScoreBand> — credit score bands (ascending `min_score`)
-    /// scaling the base insurance contribution rate per member.
-    InsuranceScoreBands,
-}
+    // ── Admin Commission ─────────────────────────────────────────────────────
+    /// u32 — admin commission in basis points deducted from each round payout.
+    /// Absent = 0 (no commission).
+    AdminCommissionBps,
 
-/// #1291: Insurance pricing band. Members whose credit score is at least
-/// `min_score` (and below the next band's `min_score`) pay the base insurance
-/// rate scaled by `multiplier_bps` (10_000 = 1x).
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InsuranceScoreBand {
-    pub min_score: i128,
-    pub multiplier_bps: u32,
-}
-
-/// #1297: Result of `can_contribute`: `Ok`, or the reason `contribute`
-/// would reject the same call.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContributeCheck {
-    Ok,
-    ContractPaused,
-    GroupCompleted,
-    GroupFrozen,
-    GroupNotYetActive,
-    GroupDissolved,
-    InvalidAmount,
-    ContributionWindowClosed,
-    MemberExited,
-    MemberBanned,
-    NotAMember,
-    CharterNotAcknowledged,
-    AlreadyContributed,
-    TokenNotApproved,
-    TokenNotWhitelisted,
-    ExchangeRateNotSet,
-    ExceedsTokenLimit,
-    InsufficientBalance,
-    ExceedsRemainingContribution,
+    // ── Protocol Fee Treasury ────────────────────────────────────────────────
+    /// Address — `ahjoor-treasury` contract that round protocol fees are routed
+    /// to. Absent = fees go to `FeeRecipient` (unchanged behaviour).
+    Treasury,
 }
 
 // ── Cross-Group Member Obligations ────────────────────────────────────────────

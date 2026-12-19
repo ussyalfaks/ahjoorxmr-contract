@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, xdr::ToXdr,
-    Address, Bytes, BytesN, Env, String, Vec,
+    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 100_000;
@@ -27,6 +27,24 @@ const MAX_VOLUME_QUERY_RANGE: u32 = 500;
 /// `record_token_volume`'s cost constant regardless of `period_ledgers`
 /// instead of scaling linearly with it.
 const VOLUME_AGG_BUCKET_COUNT: u32 = 24;
+
+/// #1302 / #1303: Maximum page size for `get_tokens_due_for_review` and
+/// `get_change_log`.
+#[cfg(feature = "contract")]
+const MAX_VIEW_PAGE_SIZE: u32 = 50;
+
+/// #1300: Minimal SEP-40 price oracle client: only `lastprice` is needed.
+#[cfg(feature = "contract")]
+mod oracle {
+    use crate::{OracleAsset, PriceData};
+    use soroban_sdk::{contractclient, Env};
+
+    #[allow(dead_code)]
+    #[contractclient(name = "PriceOracleClient")]
+    pub trait PriceOracleInterface {
+        fn lastprice(env: Env, asset: OracleAsset) -> Option<PriceData>;
+    }
+}
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,8 +80,18 @@ pub enum Error {
     CuratorProposalLimitReached = 23,
     /// Curator open-proposal limit must be at least 1.
     InvalidCuratorLimit = 24,
-    /// #1298: The protocol-wide pause registry reports a global pause.
-    ProtocolPaused = 25,
+    /// #1299: Listing fee amount must be positive and the treasury must not
+    /// be this contract.
+    InvalidListingFee = 25,
+    /// #1301: The token has no peg configuration.
+    TokenNotPegged = 26,
+    /// #1301: Peg target must be positive, the max deviation within
+    /// 1..=10_000 bps and the max price age non-zero.
+    InvalidPegConfig = 27,
+    /// #1301: The oracle returned no usable price for the pegged token.
+    OraclePriceUnavailable = 28,
+    /// #1301: The oracle price is older than the peg's max price age.
+    OraclePriceStale = 29,
 }
 
 #[contracttype]
@@ -102,6 +130,9 @@ pub struct SuspensionRecord {
 pub enum SuspensionActor {
     Admin,
     Guardian,
+    /// #1301: Applied by `check_peg` when a pegged token's oracle price
+    /// deviates beyond its limit. Only the admin can lift it.
+    DepegMonitor,
 }
 
 #[contracttype]
@@ -139,6 +170,85 @@ pub struct TokenMetadata {
 pub struct AssetIdentity {
     pub asset_code: String,
     pub issuer: Address,
+}
+
+/// #1304: Issuer account flags of a classic asset backing a SAC token,
+/// recorded when the token is listed with `add_sac_token`. A clawback-enabled
+/// asset lets its issuer pull funds out of escrows and ROSCA pools; an
+/// auth-required (or revocable) asset lets the issuer freeze balances.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SacAssetFlags {
+    /// `AUTH_REQUIRED_FLAG`: holders need issuer authorization.
+    pub auth_required: bool,
+    /// `AUTH_REVOCABLE_FLAG`: the issuer can revoke authorization (freeze).
+    pub auth_revocable: bool,
+    /// `AUTH_IMMUTABLE_FLAG`: the issuer's flags can never change.
+    pub auth_immutable: bool,
+    /// `AUTH_CLAWBACK_ENABLED_FLAG`: the issuer can claw back balances.
+    pub clawback_enabled: bool,
+}
+
+/// #1300: Price returned by a token's canonical oracle (SEP-40 `PriceData`).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceData {
+    pub price: i128,
+    /// Unix timestamp (seconds) of the price update.
+    pub timestamp: u64,
+}
+
+/// #1300: Asset identifier passed to the oracle's `lastprice` (SEP-40 `Asset`).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OracleAsset {
+    Stellar(Address),
+    Other(Symbol),
+}
+
+/// #1302: Periodic re-approval schedule for a listed token. Once
+/// `review_due_ledger` is reached the listing has expired: the token keeps
+/// working for existing positions but is rejected for new ones until the
+/// admin calls `reapprove_token`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListingReview {
+    pub review_period_ledgers: u32,
+    pub last_approved_ledger: u32,
+    pub review_due_ledger: u32,
+}
+
+/// #1303: Kind of change recorded in the whitelist change log.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WhitelistAction {
+    Added,
+    Removed,
+    Suspended,
+    SuspensionLifted,
+    SuspensionExtended,
+    Deprecated,
+    Undeprecated,
+    /// A deprecated token reached its sunset ledger and was delisted.
+    Sunset,
+    /// Tier id assigned to the token.
+    TierAssigned(u32),
+    /// #1302: Listing re-approved after review.
+    Reapproved,
+}
+
+/// #1303: One entry of the whitelist change log.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WhitelistChange {
+    /// Position in the log, starting at 0.
+    pub id: u32,
+    pub token: Address,
+    pub action: WhitelistAction,
+    /// Who made the change. Changes executed by multisig, governance or the
+    /// contract itself (lazy sunset) record the contract's own address.
+    pub actor: Address,
+    pub ledger: u32,
 }
 
 /// Deprecation state of a whitelisted token. A deprecated token must not be
@@ -276,6 +386,32 @@ pub enum DataKey {
     PauseRegistry,
 }
 
+/// Storage keys added after `DataKey` reached the contract spec's 50-variant
+/// limit for a union type.
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey2 {
+    /// #1300: Max age (seconds) of the canonical oracle price for a token.
+    MaxPriceAge(Address),
+    /// #1300: Present while a token's oracle price is known to be stale, so
+    /// `TokenPriceStale` is emitted only once per staleness episode.
+    PriceStale(Address),
+    /// #1302: Re-approval schedule for a token.
+    ListingReview(Address),
+    /// #1302: `Map<Address, u32>` of every token with a review period to its
+    /// `review_due_ledger`, so the due-for-review view is a single read.
+    ReviewDueIndex,
+    /// #1303: Number of entries in the whitelist change log.
+    ChangeLogCount,
+    /// #1303: Whitelist change log entry keyed by id.
+    ChangeLogEntry(u32),
+    /// #1304: Issuer flags recorded for a SAC token by `add_sac_token`.
+    SacAssetFlags(Address),
+    /// #1304: When true, clawback-enabled assets can only be listed with
+    /// `allow_clawback = true`.
+    RequireClawbackOptIn,
+}
+
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProposalStatus {
@@ -343,8 +479,14 @@ const DEFAULT_CURATOR_MAX_OPEN_PROPOSALS: u32 = 3;
 
 mod events;
 mod client;
+pub mod listing_fee;
+pub mod peg;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_listing_fee;
+#[cfg(test)]
+mod test_peg;
 #[cfg(test)]
 mod test_contract_allowlist;
 #[cfg(test)]
@@ -368,9 +510,21 @@ mod test_curator;
 #[cfg(test)]
 mod test_token_removal;
 #[cfg(test)]
-mod test_pause_registry;
+mod test_price_staleness;
+#[cfg(test)]
+mod test_listing_review;
+#[cfg(test)]
+mod test_change_log;
+#[cfg(test)]
+mod test_sac_flags;
 
 pub use client::TokenWhitelistClient;
+pub use listing_fee::ListingFeeConfig;
+pub use peg::PegConfig;
+#[cfg(feature = "contract")]
+use listing_fee::ListingFeeKey;
+#[cfg(feature = "contract")]
+use peg::PegKey;
 
 #[cfg(feature = "contract")]
 #[contract]
@@ -432,6 +586,7 @@ impl TokenWhitelistContract {
         // over from an earlier deprecation no longer applies.
         env.storage().persistent().remove(&DataKey::TokenReplacement(token.clone()));
         Self::increment_whitelist_version(&env);
+        Self::log_change(&env, &token, WhitelistAction::Added, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         events::emit_token_whitelisted(&env, token, admin);
     }
@@ -471,6 +626,7 @@ impl TokenWhitelistContract {
         Self::increment_whitelist_version(&env);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         for token in tokens.iter() {
+            Self::log_change(&env, &token, WhitelistAction::Added, &admin);
             events::emit_token_whitelisted(&env, token, admin.clone());
         }
     }
@@ -498,6 +654,7 @@ impl TokenWhitelistContract {
         }
         Self::delist_token_storage(&env, &token);
         Self::increment_whitelist_version(&env);
+        Self::log_change(&env, &token, WhitelistAction::Removed, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         events::emit_token_delisted(&env, token, admin);
     }
@@ -517,16 +674,17 @@ impl TokenWhitelistContract {
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
-        Self::do_assign_tier(&env, token, tier_id);
+        Self::do_assign_tier(&env, token, tier_id, admin);
     }
 
-    fn do_assign_tier(env: &Env, token: Address, tier_id: u32) {
+    fn do_assign_tier(env: &Env, token: Address, tier_id: u32, actor: Address) {
         let env = env.clone();
         if env.storage().instance().get::<_, TierLimits>(&DataKey::RiskTier(tier_id)).is_none() {
             panic!("RiskTierNotDefined");
         }
         env.storage().persistent().set(&DataKey::TokenTier(token.clone()), &tier_id);
         env.storage().persistent().extend_ttl(&DataKey::TokenTier(token.clone()), PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Self::log_change(&env, &token, WhitelistAction::TierAssigned(tier_id), &actor);
         events::emit_token_tier_assigned(&env, token, tier_id);
     }
 
@@ -622,8 +780,23 @@ impl TokenWhitelistContract {
     /// token address must be the SAC derived from `asset_code` + `issuer`,
     /// so a look-alike contract cannot be listed under a known asset's name.
     /// The verified identity is stored and readable via `get_asset_identity`.
-    pub fn add_sac_token(env: Env, admin: Address, token: Address, asset_code: String, issuer: Address) {
-        Self::require_not_globally_paused(&env);
+    ///
+    /// #1304: `issuer_flags` are the issuer account's flags and are recorded
+    /// for the token (`get_sac_asset_flags`). Contracts cannot read account
+    /// entries, so the admin supplies them from the ledger; the contract
+    /// validates the combination and, when the SAC is deployed, checks
+    /// `auth_required` against what the SAC itself reports. If
+    /// `set_require_clawback_opt_in(true)` is in effect, a clawback-enabled
+    /// asset is only listed when `allow_clawback` is `true`.
+    pub fn add_sac_token(
+        env: Env,
+        admin: Address,
+        token: Address,
+        asset_code: String,
+        issuer: Address,
+        issuer_flags: SacAssetFlags,
+        allow_clawback: bool,
+    ) {
         admin.require_auth();
         Self::require_admin(&env, &admin);
         Self::require_no_multisig(&env);
@@ -631,12 +804,66 @@ impl TokenWhitelistContract {
         if expected != token {
             panic_with_error!(&env, Error::AssetAddressMismatch);
         }
+        Self::validate_sac_asset_flags(&env, &token, &issuer_flags);
+        if issuer_flags.clawback_enabled
+            && !allow_clawback
+            && Self::get_require_clawback_opt_in(env.clone())
+        {
+            panic_with_error!(&env, Error::ClawbackOptInRequired);
+        }
         Self::do_add_token(&env, token.clone(), admin);
         let identity = AssetIdentity { asset_code: asset_code.clone(), issuer: issuer.clone() };
         let key = DataKey::AssetIdentity(token.clone());
         env.storage().persistent().set(&key, &identity);
         env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
-        events::emit_asset_identity_set(&env, token, asset_code, issuer);
+        let flags_key = DataKey2::SacAssetFlags(token.clone());
+        env.storage().persistent().set(&flags_key, &issuer_flags);
+        env.storage().persistent().extend_ttl(&flags_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        events::emit_asset_identity_set(&env, token.clone(), asset_code, issuer);
+        events::emit_sac_asset_flags_recorded(&env, token, issuer_flags);
+    }
+
+    /// #1304: Rejects flag combinations Stellar does not allow, and a
+    /// declared `auth_required` that contradicts the deployed SAC.
+    ///
+    /// The SAC's `authorized(addr)` for a contract address with no balance
+    /// entry is `!AUTH_REQUIRED` of the issuer, read live from the ledger.
+    /// This contract is not meant to hold SAC balances, so its own address
+    /// is used as the probe.
+    /// The check is skipped if the SAC is not deployed yet (or its issuer
+    /// account is missing), since there is then nothing to read.
+    fn validate_sac_asset_flags(env: &Env, token: &Address, flags: &SacAssetFlags) {
+        if flags.clawback_enabled && !flags.auth_revocable {
+            panic_with_error!(env, Error::InvalidAssetFlags);
+        }
+        let sac = token::StellarAssetClient::new(env, token);
+        if let Ok(Ok(authorized)) = sac.try_authorized(&env.current_contract_address()) {
+            if authorized == flags.auth_required {
+                panic_with_error!(env, Error::AssetFlagsMismatch);
+            }
+        }
+    }
+
+    /// #1304: Issuer flags recorded when `token` was listed with
+    /// `add_sac_token`. `None` for tokens listed by address alone.
+    pub fn get_sac_asset_flags(env: Env, token: Address) -> Option<SacAssetFlags> {
+        env.storage().persistent().get(&DataKey2::SacAssetFlags(token))
+    }
+
+    /// #1304: Require (`true`) or stop requiring (`false`) the explicit
+    /// `allow_clawback` opt-in to list clawback-enabled assets. Admin-gated.
+    pub fn set_require_clawback_opt_in(env: Env, admin: Address, required: bool) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        env.storage().instance().set(&DataKey2::RequireClawbackOptIn, &required);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        events::emit_clawback_opt_in_requirement_set(&env, admin, required);
+    }
+
+    /// #1304: Whether listing a clawback-enabled asset needs the explicit
+    /// opt-in. Defaults to `false`.
+    pub fn get_require_clawback_opt_in(env: Env) -> bool {
+        env.storage().instance().get(&DataKey2::RequireClawbackOptIn).unwrap_or(false)
     }
 
     /// #1185: Verified classic-asset identity of a SAC token listed with
@@ -741,15 +968,24 @@ impl TokenWhitelistContract {
     /// used to open new escrows, subscriptions, ROSCA groups, etc. Existing
     /// positions should keep using `is_token_allowed`, which accepts a
     /// deprecated token until its sunset ledger.
+    ///
+    /// #1302: a token whose listing review has expired is treated the same
+    /// way: rejected here, still accepted by `is_token_allowed`, until the
+    /// admin calls `reapprove_token`.
     pub fn is_token_allowed_for_new(env: Env, token: Address) -> bool {
         if !Self::is_token_allowed(env.clone(), token.clone()) {
             return false;
         }
-        !env.storage().persistent().has(&DataKey::TokenDeprecation(token))
+        if env.storage().persistent().has(&DataKey::TokenDeprecation(token.clone())) {
+            return false;
+        }
+        !Self::listing_expired(&env, &token)
     }
 
     /// Combined usability check: returns `true` only if the token is whitelisted,
-    /// not suspended, not deprecated, and passes quota checks (if configured).
+    /// not suspended, not deprecated, its listing review (#1302) has not
+    /// expired, it passes quota checks (if configured) and, when a max price
+    /// age is configured (#1300), its canonical-oracle price is fresh.
     /// This is the most comprehensive check for whether a token can be used
     /// in a new transaction or position.
     pub fn is_token_usable(env: Env, token: Address) -> bool {
@@ -757,37 +993,34 @@ impl TokenWhitelistContract {
         if !Self::is_token_allowed(env.clone(), token.clone()) {
             return false;
         }
-        
+
         // Check deprecation status
         if env.storage().persistent().has(&DataKey::TokenDeprecation(token.clone())) {
             return false;
         }
-        
-        // Check if token has quota restrictions and if they're exceeded
+
+        // #1302: an expired listing is usable for existing positions only.
+        if Self::listing_expired(&env, &token) {
+            return false;
+        }
+
+        // Check if token has quota restrictions and if they're exceeded.
+        // `bucket_span` is clamped to 1 as in `record_token_volume`: quota
+        // periods shorter than `VOLUME_AGG_BUCKET_COUNT` ledgers would
+        // otherwise divide by zero.
         let quota_key = DataKey::TokenQuota(token.clone());
         if let Some(quota) = env.storage().persistent().get::<_, TokenQuota>(&quota_key) {
-            let current_ledger = env.ledger().sequence();
-            let bucket_span = quota.period_ledgers / VOLUME_AGG_BUCKET_COUNT;
-            let current_bucket_id = current_ledger / bucket_span;
-            
-            let mut total_volume: i128 = 0;
-            for slot_idx in 0..VOLUME_AGG_BUCKET_COUNT {
-                let key = DataKey::TokenVolumeAggBucket(token.clone(), slot_idx);
-                if let Some(bucket) = env.storage().persistent().get::<_, VolumeAggBucket>(&key) {
-                    if current_bucket_id >= bucket.bucket_id 
-                        && current_bucket_id - bucket.bucket_id < VOLUME_AGG_BUCKET_COUNT {
-                        total_volume = total_volume.saturating_add(bucket.volume);
-                    }
-                }
-            }
-            
+            let bucket_span = (quota.period_ledgers / VOLUME_AGG_BUCKET_COUNT).max(1);
+            let current_bucket_id = env.ledger().sequence() / bucket_span;
+            let total_volume = Self::sum_live_volume_buckets(&env, &token, current_bucket_id);
             // If quota is already exceeded, token is not usable
             if total_volume >= quota.max_volume_per_period {
                 return false;
             }
         }
-        
-        true
+
+        // #1300: oracle staleness (checked last: it is a cross-contract call).
+        Self::check_price_freshness(&env, &token)
     }
 
     /// Marks a whitelisted token as deprecated. The token is rejected by
@@ -848,6 +1081,7 @@ impl TokenWhitelistContract {
             None => env.storage().persistent().remove(&replacement_key),
         }
         Self::adjust_deprecated_count(&env, true);
+        Self::log_change(&env, &token, WhitelistAction::Deprecated, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         events::emit_token_deprecated(&env, token, admin, sunset_ledger, replacement);
     }
@@ -877,6 +1111,7 @@ impl TokenWhitelistContract {
         env.storage().persistent().remove(&key);
         env.storage().persistent().remove(&DataKey::TokenReplacement(token.clone()));
         Self::adjust_deprecated_count(&env, false);
+        Self::log_change(&env, &token, WhitelistAction::Undeprecated, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         events::emit_token_undeprecated(&env, token, admin);
     }
@@ -1033,6 +1268,157 @@ impl TokenWhitelistContract {
             .unwrap_or(0)
     }
 
+    // ==================== STABLECOIN DEPEG MONITOR (#1301) ====================
+
+    /// Admin: mark a whitelisted `token` as pegged to `target_price` (in the
+    /// oracle's price scale) against `quote`, read from `oracle`. `check_peg`
+    /// suspends the token once the price deviates by more than
+    /// `max_deviation_bps`, using prices at most `max_price_age_secs` old.
+    /// Replaces any previous peg configuration for the token.
+    pub fn set_token_peg(
+        env: Env,
+        admin: Address,
+        token: Address,
+        oracle: Address,
+        quote: Address,
+        target_price: i128,
+        max_deviation_bps: u32,
+        max_price_age_secs: u64,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if !Self::is_whitelisted(env.clone(), token.clone()) {
+            panic_with_error!(&env, Error::TokenNotWhitelisted);
+        }
+        if target_price <= 0
+            || max_deviation_bps == 0
+            || max_deviation_bps > 10_000
+            || max_price_age_secs == 0
+        {
+            panic_with_error!(&env, Error::InvalidPegConfig);
+        }
+        let key = PegKey::TokenPeg(token.clone());
+        env.storage().persistent().set(
+            &key,
+            &PegConfig {
+                oracle: oracle.clone(),
+                quote: quote.clone(),
+                target_price,
+                max_deviation_bps,
+                max_price_age_secs,
+            },
+        );
+        env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenPegSet {
+            token,
+            oracle,
+            quote,
+            target_price,
+            max_deviation_bps,
+            max_price_age_secs,
+        }
+        .publish(&env);
+    }
+
+    /// Admin: stop monitoring `token`'s peg. Does not lift an active
+    /// suspension; use `lift_token_suspension` for that.
+    pub fn remove_token_peg(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        let key = PegKey::TokenPeg(token.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::TokenNotPegged);
+        }
+        env.storage().persistent().remove(&key);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenPegRemoved { token }.publish(&env);
+    }
+
+    pub fn get_token_peg(env: Env, token: Address) -> Option<PegConfig> {
+        env.storage().persistent().get(&PegKey::TokenPeg(token))
+    }
+
+    /// Permissionless: reads `token`'s oracle price and, if it deviates from
+    /// the peg target by more than the configured limit, suspends the token
+    /// with no expiry. Only the admin can reinstate it, with
+    /// `lift_token_suspension`. Returns `true` when the token is depegged
+    /// (suspended now or already by an earlier check), `false` when the
+    /// price is within the peg.
+    ///
+    /// Fails with `TokenNotPegged`, `TokenNotWhitelisted`,
+    /// `OraclePriceUnavailable` (no price, a non-positive price or a failing
+    /// oracle) or `OraclePriceStale`, so a missing or old price never
+    /// suspends a token.
+    pub fn check_peg(env: Env, token: Address) -> bool {
+        let peg_key = PegKey::TokenPeg(token.clone());
+        let config: PegConfig = env
+            .storage().persistent()
+            .get(&peg_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::TokenNotPegged));
+        if !Self::is_whitelisted(env.clone(), token.clone()) {
+            panic_with_error!(&env, Error::TokenNotWhitelisted);
+        }
+        let price_data = match peg::PegOracleClient::new(&env, &config.oracle)
+            .try_lastprice(&token, &config.quote)
+        {
+            Ok(Ok(Some(p))) if p.price > 0 => p,
+            _ => panic_with_error!(&env, Error::OraclePriceUnavailable),
+        };
+        let age = env.ledger().timestamp().saturating_sub(price_data.timestamp);
+        if age > config.max_price_age_secs {
+            panic_with_error!(&env, Error::OraclePriceStale);
+        }
+        env.storage().persistent().extend_ttl(&peg_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        if !peg::is_depegged(price_data.price, config.target_price, config.max_deviation_bps) {
+            return false;
+        }
+
+        let record_key = DataKey::SuspensionRecord(token.clone());
+        let existing: Option<SuspensionRecord> = env.storage().persistent().get(&record_key);
+        if existing.map(|r| r.expiry_ledger == peg::DEPEG_SUSPENSION_EXPIRY).unwrap_or(false) {
+            // Already suspended by an earlier check; waits for the admin.
+            return true;
+        }
+        // Any shorter (timed or guardian) suspension is replaced by one that
+        // only the admin can lift.
+        let current_ledger = env.ledger().sequence();
+        let reason_hash: BytesN<32> = env
+            .crypto()
+            .sha256(&Bytes::from_slice(&env, b"ahjoor:depeg"))
+            .to_bytes();
+        env.storage().persistent().set(
+            &record_key,
+            &SuspensionRecord {
+                expiry_ledger: peg::DEPEG_SUSPENSION_EXPIRY,
+                reason_hash: reason_hash.clone(),
+            },
+        );
+        env.storage().persistent().extend_ttl(&record_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Self::add_to_suspension_history(
+            &env,
+            &token,
+            SuspensionHistoryEntry {
+                start_ledger: current_ledger,
+                expiry_ledger: peg::DEPEG_SUSPENSION_EXPIRY,
+                reason_hash: reason_hash.clone(),
+                actor: SuspensionActor::DepegMonitor,
+                suspended_by: env.current_contract_address(),
+            },
+        );
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenDepegged {
+            token: token.clone(),
+            price: price_data.price,
+            target_price: config.target_price,
+            deviation_bps: peg::deviation_bps(price_data.price, config.target_price),
+            max_deviation_bps: config.max_deviation_bps,
+        }
+        .publish(&env);
+        events::emit_token_suspended(&env, token, peg::DEPEG_SUSPENSION_EXPIRY, reason_hash);
+        true
+    }
+
     fn apply_suspension(
         env: &Env,
         token: &Address,
@@ -1074,6 +1460,7 @@ impl TokenWhitelistContract {
                 suspended_by: suspended_by.clone(),
             },
         );
+        Self::log_change(env, token, WhitelistAction::Suspended, suspended_by);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         if actor == SuspensionActor::Guardian {
             events::emit_token_suspended_by_guardian(env, token.clone(), suspended_by.clone(), expiry_ledger);
@@ -1097,6 +1484,7 @@ impl TokenWhitelistContract {
             panic!("No active suspension");
         }
         env.storage().persistent().remove(&DataKey::SuspensionRecord(token.clone()));
+        Self::log_change(&env, &token, WhitelistAction::SuspensionLifted, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         events::emit_token_suspension_lifted(&env, token, admin, current_ledger);
     }
@@ -1132,6 +1520,7 @@ impl TokenWhitelistContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        Self::log_change(&env, &token, WhitelistAction::SuspensionExtended, &admin);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         Ok(())
     }
@@ -1503,6 +1892,13 @@ impl TokenWhitelistContract {
         if env.storage().persistent().has(&DataKey::AssetIdentity(token.clone())) {
             env.storage().persistent().remove(&DataKey::AssetIdentity(token.clone()));
         }
+        env.storage().persistent().remove(&DataKey2::SacAssetFlags(token.clone()));
+        env.storage().persistent().remove(&DataKey2::MaxPriceAge(token.clone()));
+        env.storage().persistent().remove(&DataKey2::PriceStale(token.clone()));
+        if env.storage().persistent().has(&DataKey2::ListingReview(token.clone())) {
+            env.storage().persistent().remove(&DataKey2::ListingReview(token.clone()));
+            Self::set_review_index(env, token, None);
+        }
     }
 
     /// Tracks `DeprecatedTokenCount` when it exists (see its doc comment).
@@ -1535,8 +1931,304 @@ impl TokenWhitelistContract {
             return false;
         }
         Self::delist_token_storage(env, token);
+        Self::log_change(env, token, WhitelistAction::Sunset, &env.current_contract_address());
         events::emit_token_sunset(env, token.clone(), dep.sunset_ledger, current_ledger);
         true
+    }
+
+    // ==================== #1300: ORACLE PRICE STALENESS ====================
+
+    /// Set the maximum age, in seconds, of `token`'s canonical-oracle price
+    /// (`TokenMetadata::canonical_oracle`). While set, `is_token_usable`
+    /// returns `false` whenever that price is older than `max_age_seconds`,
+    /// or cannot be read at all. Admin-gated.
+    pub fn set_max_price_age(env: Env, admin: Address, token: Address, max_age_seconds: u64) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if !env.storage().persistent().has(&DataKey::WhitelistMembership(token.clone())) {
+            panic!("Token not whitelisted");
+        }
+        if max_age_seconds == 0 {
+            panic_with_error!(&env, Error::InvalidMaxPriceAge);
+        }
+        let key = DataKey2::MaxPriceAge(token.clone());
+        env.storage().persistent().set(&key, &max_age_seconds);
+        env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        events::emit_max_price_age_set(&env, token, max_age_seconds);
+    }
+
+    /// Stop checking `token`'s oracle price age. Admin-gated.
+    pub fn remove_max_price_age(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        let key = DataKey2::MaxPriceAge(token.clone());
+        if !env.storage().persistent().has(&key) {
+            panic!("Max price age not set");
+        }
+        env.storage().persistent().remove(&key);
+        env.storage().persistent().remove(&DataKey2::PriceStale(token.clone()));
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        events::emit_max_price_age_removed(&env, token);
+    }
+
+    /// Max oracle price age (seconds) configured for `token`, if any.
+    pub fn get_max_price_age(env: Env, token: Address) -> Option<u64> {
+        env.storage().persistent().get(&DataKey2::MaxPriceAge(token))
+    }
+
+    /// Read-only staleness check: `true` when a max price age is configured
+    /// for `token` and its canonical-oracle price is older than that, or
+    /// missing. Unlike `is_token_usable` this never writes or emits events.
+    pub fn is_price_stale(env: Env, token: Address) -> bool {
+        Self::evaluate_price_age(&env, &token)
+            .map(|(stale, _, _)| stale)
+            .unwrap_or(false)
+    }
+
+    /// `None` when no max price age is configured for `token`; otherwise
+    /// `(stale, max_age_seconds, price_timestamp)`. A price counts as stale
+    /// when the token has no canonical oracle, the oracle call fails or
+    /// returns no price or a non-positive price, or the price is older than
+    /// the max age. `price_timestamp` is 0 when no price could be read.
+    fn evaluate_price_age(env: &Env, token: &Address) -> Option<(bool, u64, u64)> {
+        let max_age: u64 = env.storage().persistent().get(&DataKey2::MaxPriceAge(token.clone()))?;
+        let oracle_addr: Option<Address> = env
+            .storage().persistent()
+            .get::<_, TokenMetadata>(&DataKey::TokenMetadata(token.clone()))
+            .and_then(|md| md.canonical_oracle);
+        let price_timestamp: Option<u64> = oracle_addr.and_then(|addr| {
+            match oracle::PriceOracleClient::new(env, &addr)
+                .try_lastprice(&OracleAsset::Stellar(token.clone()))
+            {
+                Ok(Ok(Some(price))) if price.price > 0 => Some(price.timestamp),
+                _ => None,
+            }
+        });
+        let stale = match price_timestamp {
+            Some(ts) => env.ledger().timestamp().saturating_sub(ts) > max_age,
+            None => true,
+        };
+        Some((stale, max_age, price_timestamp.unwrap_or(0)))
+    }
+
+    /// Returns `true` if the token passes the oracle staleness check (or has
+    /// none configured). Emits `TokenPriceStale` the first time staleness is
+    /// detected, and `TokenPriceFresh` once a fresh price is seen again, so
+    /// each staleness episode produces exactly one stale event.
+    fn check_price_freshness(env: &Env, token: &Address) -> bool {
+        let Some((stale, max_age, price_timestamp)) = Self::evaluate_price_age(env, token) else {
+            return true;
+        };
+        let flag_key = DataKey2::PriceStale(token.clone());
+        let flagged = env.storage().persistent().has(&flag_key);
+        if stale && !flagged {
+            env.storage().persistent().set(&flag_key, &true);
+            env.storage().persistent().extend_ttl(&flag_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+            events::emit_token_price_stale(
+                env,
+                token.clone(),
+                price_timestamp,
+                max_age,
+                env.ledger().timestamp(),
+            );
+        } else if !stale && flagged {
+            env.storage().persistent().remove(&flag_key);
+            events::emit_token_price_fresh(env, token.clone(), price_timestamp);
+        }
+        !stale
+    }
+
+    // ==================== #1302: LISTING REVIEW / EXPIRY ====================
+
+    /// Require `token` to be re-approved every `review_period_ledgers`.
+    /// The first call starts the clock at the current ledger; calling it
+    /// again changes the period but keeps the last approval ledger.
+    /// Admin-gated.
+    pub fn set_review_period(env: Env, admin: Address, token: Address, review_period_ledgers: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if !env.storage().persistent().has(&DataKey::WhitelistMembership(token.clone())) {
+            panic!("Token not whitelisted");
+        }
+        if review_period_ledgers == 0 {
+            panic_with_error!(&env, Error::InvalidReviewPeriod);
+        }
+        let last_approved_ledger = env
+            .storage().persistent()
+            .get::<_, ListingReview>(&DataKey2::ListingReview(token.clone()))
+            .map(|r| r.last_approved_ledger)
+            .unwrap_or_else(|| env.ledger().sequence());
+        let review = ListingReview {
+            review_period_ledgers,
+            last_approved_ledger,
+            review_due_ledger: Self::review_due(&env, last_approved_ledger, review_period_ledgers),
+        };
+        Self::store_listing_review(&env, &token, &review);
+        events::emit_review_period_set(&env, token, review_period_ledgers, review.review_due_ledger);
+    }
+
+    /// Stop requiring periodic re-approval for `token`. Admin-gated.
+    pub fn clear_review_period(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        let key = DataKey2::ListingReview(token.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::ReviewPeriodNotSet);
+        }
+        env.storage().persistent().remove(&key);
+        Self::set_review_index(&env, &token, None);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        events::emit_review_period_cleared(&env, token);
+    }
+
+    /// Re-approve `token` after review: restarts its review period from the
+    /// current ledger and, if the listing had expired, makes it usable for
+    /// new positions again. Admin-gated.
+    pub fn reapprove_token(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if !env.storage().persistent().has(&DataKey::WhitelistMembership(token.clone())) {
+            panic!("Token not whitelisted");
+        }
+        let mut review: ListingReview = env
+            .storage().persistent()
+            .get(&DataKey2::ListingReview(token.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::ReviewPeriodNotSet));
+        let now = env.ledger().sequence();
+        review.last_approved_ledger = now;
+        review.review_due_ledger = Self::review_due(&env, now, review.review_period_ledgers);
+        Self::store_listing_review(&env, &token, &review);
+        Self::log_change(&env, &token, WhitelistAction::Reapproved, &admin);
+        events::emit_token_reapproved(&env, token, admin, review.review_due_ledger);
+    }
+
+    /// Re-approval schedule for `token`, if one is configured.
+    pub fn get_listing_review(env: Env, token: Address) -> Option<ListingReview> {
+        env.storage().persistent().get(&DataKey2::ListingReview(token))
+    }
+
+    /// `true` when `token` has a review period and its review is overdue.
+    pub fn is_listing_expired(env: Env, token: Address) -> bool {
+        Self::listing_expired(&env, &token)
+    }
+
+    /// Tokens whose review is due at or before `current ledger +
+    /// within_ledgers` (pass 0 for tokens already expired). Paginated over
+    /// the matching tokens, in address order; `limit` is capped at 50.
+    pub fn get_tokens_due_for_review(
+        env: Env,
+        within_ledgers: u32,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<Address> {
+        let index: Map<Address, u32> = env
+            .storage().persistent()
+            .get(&DataKey2::ReviewDueIndex)
+            .unwrap_or_else(|| Map::new(&env));
+        let horizon = env.ledger().sequence().saturating_add(within_ledgers);
+        let limit = limit.min(MAX_VIEW_PAGE_SIZE);
+        let mut skipped = 0u32;
+        let mut page = Vec::new(&env);
+        for (token, due) in index.iter() {
+            if page.len() >= limit {
+                break;
+            }
+            if due > horizon {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            page.push_back(token);
+        }
+        page
+    }
+
+    fn listing_expired(env: &Env, token: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .get::<_, ListingReview>(&DataKey2::ListingReview(token.clone()))
+            .map(|r| env.ledger().sequence() >= r.review_due_ledger)
+            .unwrap_or(false)
+    }
+
+    fn review_due(env: &Env, from_ledger: u32, period: u32) -> u32 {
+        from_ledger
+            .checked_add(period)
+            .unwrap_or_else(|| panic_with_error!(env, Error::InvalidReviewPeriod))
+    }
+
+    fn store_listing_review(env: &Env, token: &Address, review: &ListingReview) {
+        let key = DataKey2::ListingReview(token.clone());
+        env.storage().persistent().set(&key, review);
+        env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Self::set_review_index(env, token, Some(review.review_due_ledger));
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Sets (`Some(due)`) or removes (`None`) `token` in `ReviewDueIndex`.
+    fn set_review_index(env: &Env, token: &Address, due: Option<u32>) {
+        let mut index: Map<Address, u32> = env
+            .storage().persistent()
+            .get(&DataKey2::ReviewDueIndex)
+            .unwrap_or_else(|| Map::new(env));
+        match due {
+            Some(d) => index.set(token.clone(), d),
+            None => {
+                if index.remove(token.clone()).is_none() {
+                    return;
+                }
+            }
+        }
+        env.storage().persistent().set(&DataKey2::ReviewDueIndex, &index);
+        env.storage().persistent().extend_ttl(
+            &DataKey2::ReviewDueIndex,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    // ==================== #1303: WHITELIST CHANGE LOG ====================
+
+    /// A page of the whitelist change log, oldest first, starting at entry
+    /// `start`. `limit` is capped at 50; an empty page means `start` is past
+    /// the end (see `get_change_log_count`).
+    pub fn get_change_log(env: Env, start: u32, limit: u32) -> Vec<WhitelistChange> {
+        let count = Self::get_change_log_count(env.clone());
+        let start = start.min(count);
+        let end = start + limit.min(MAX_VIEW_PAGE_SIZE).min(count - start);
+        let mut page = Vec::new(&env);
+        for id in start..end {
+            if let Some(entry) = env
+                .storage().persistent()
+                .get::<_, WhitelistChange>(&DataKey2::ChangeLogEntry(id))
+            {
+                page.push_back(entry);
+            }
+        }
+        page
+    }
+
+    /// Total number of entries ever written to the change log.
+    pub fn get_change_log_count(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey2::ChangeLogCount).unwrap_or(0)
+    }
+
+    fn log_change(env: &Env, token: &Address, action: WhitelistAction, actor: &Address) {
+        let id: u32 = env.storage().instance().get(&DataKey2::ChangeLogCount).unwrap_or(0);
+        let entry = WhitelistChange {
+            id,
+            token: token.clone(),
+            action,
+            actor: actor.clone(),
+            ledger: env.ledger().sequence(),
+        };
+        let key = DataKey2::ChangeLogEntry(id);
+        env.storage().persistent().set(&key, &entry);
+        env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        env.storage().instance().set(&DataKey2::ChangeLogCount, &(id + 1));
     }
 
     // ==================== #1182: M-OF-N MULTISIG ADMIN ====================
@@ -1647,7 +2339,9 @@ impl TokenWhitelistContract {
             match proposal.action.clone() {
                 MultisigAction::AddToken(token) => Self::do_add_token(env, token, executor),
                 MultisigAction::RemoveToken(token) => Self::do_remove_token(env, token, executor),
-                MultisigAction::AssignTier(token, tier_id) => Self::do_assign_tier(env, token, tier_id),
+                MultisigAction::AssignTier(token, tier_id) => {
+                    Self::do_assign_tier(env, token, tier_id, executor)
+                }
             }
             proposal.executed = true;
             events::emit_multisig_change_executed(env, proposal.id);
@@ -1913,6 +2607,12 @@ impl TokenWhitelistContract {
                 panic!("InsufficientProposerStake");
             }
         }
+        // #1299: collect the non-refundable application fee, if configured.
+        let fee_paid: Option<ListingFeeConfig> = Self::get_listing_fee(env.clone())
+            .filter(|fee| !(is_curator && fee.curators_exempt));
+        if let Some(fee) = &fee_paid {
+            token::Client::new(&env, &fee.token).transfer(&proposer, &fee.treasury, &fee.amount);
+        }
         let voting_window: u32 = env
             .storage().instance()
             .get(&DataKey::VotingWindowLedgers)
@@ -1945,8 +2645,68 @@ impl TokenWhitelistContract {
             env.storage().persistent().set(&sponsor_key, &proposer);
             env.storage().persistent().extend_ttl(&sponsor_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
         }
+        if let Some(fee) = fee_paid {
+            listing_fee::ListingFeeCollected {
+                proposal_id,
+                proposer: proposer.clone(),
+                token: fee.token,
+                amount: fee.amount,
+                treasury: fee.treasury,
+            }
+            .publish(&env);
+        }
         events::emit_listing_proposed(&env, proposal_id, token, proposer);
         proposal_id
+    }
+
+    // ==================== LISTING APPLICATION FEE (#1299) ====================
+
+    /// Admin: charge `amount` of `fee_token` to open a listing proposal,
+    /// forwarded to `treasury`. With `curators_exempt`, curators propose
+    /// without paying. Replaces any previous fee; applies to proposals
+    /// created afterwards.
+    pub fn set_listing_fee(
+        env: Env,
+        admin: Address,
+        fee_token: Address,
+        amount: i128,
+        treasury: Address,
+        curators_exempt: bool,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if amount <= 0 || treasury == env.current_contract_address() {
+            panic_with_error!(&env, Error::InvalidListingFee);
+        }
+        let config = ListingFeeConfig {
+            token: fee_token.clone(),
+            amount,
+            treasury: treasury.clone(),
+            curators_exempt,
+        };
+        env.storage().instance().set(&ListingFeeKey::ListingFeeConfig, &config);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        listing_fee::ListingFeeSet {
+            token: fee_token,
+            amount,
+            treasury,
+            curators_exempt,
+        }
+        .publish(&env);
+    }
+
+    /// Admin: stop charging a listing fee.
+    pub fn clear_listing_fee(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        env.storage().instance().remove(&ListingFeeKey::ListingFeeConfig);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        listing_fee::ListingFeeCleared { admin }.publish(&env);
+    }
+
+    /// The listing fee configuration, or `None` when no fee is charged.
+    pub fn get_listing_fee(env: Env) -> Option<ListingFeeConfig> {
+        env.storage().instance().get(&ListingFeeKey::ListingFeeConfig)
     }
 
     pub fn vote_listing(env: Env, voter: Address, proposal_id: u32, approve: bool, weight: i128) {
@@ -2051,6 +2811,7 @@ impl TokenWhitelistContract {
             env.storage().persistent().extend_ttl(&DataKey::WhitelistedTokens, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
             env.storage().persistent().set(&membership_key, &true);
             env.storage().persistent().extend_ttl(&membership_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+            Self::log_change(&env, &proposal.token, WhitelistAction::Added, &env.current_contract_address());
         }
         proposal.status = ProposalStatus::Enacted;
         Self::release_curator_slot(&env, proposal_id);
@@ -2279,6 +3040,8 @@ impl TokenWhitelistContract {
         // Remove the token
         Self::delist_token_storage(&env, &token);
         
+        Self::log_change(&env, &token, WhitelistAction::Removed, &removal_request.requester);
+
         // Remove the removal request
         env.storage().persistent().remove(&removal_key);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
