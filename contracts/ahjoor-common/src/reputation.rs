@@ -355,7 +355,7 @@ impl ReputationRegistryContract {
 #[cfg(all(test, feature = "contract"))]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
 
     struct Setup {
         env: Env,
@@ -419,6 +419,23 @@ mod tests {
         assert_eq!(signals.len(), 1);
         assert_eq!(signals.get(0).unwrap().raw_score, -20);
         assert_eq!(s.client.get_reputation(&s.user).combined_score, Some(4_800));
+    }
+
+    #[test]
+    fn test_updated_ledger_tracks_latest_report() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+
+        s.env.ledger().with_mut(|l| l.sequence_number = 100);
+        s.client.report_signal(&s.rosca, &s.user, &10, &6_000);
+        assert_eq!(s.client.get_signals(&s.user).get(0).unwrap().updated_ledger, 100);
+
+        // A newer report resets the signal's age.
+        s.env.ledger().with_mut(|l| l.sequence_number = 500);
+        s.client.report_signal(&s.rosca, &s.user, &10, &6_000);
+        assert_eq!(s.client.get_signals(&s.user).get(0).unwrap().updated_ledger, 500);
+        let rep = s.client.get_reputation(&s.user);
+        assert_eq!(rep.sources.get(0).unwrap().updated_ledger, 500);
     }
 
     #[test]
