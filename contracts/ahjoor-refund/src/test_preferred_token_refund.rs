@@ -500,6 +500,21 @@ fn test_whitelist_pair_slippage_cap_tightens_global_tolerance() {
 }
 
 #[test]
+fn test_whitelist_pair_slippage_cap_does_not_loosen_global_tolerance() {
+    let s = setup();
+    // Executes 3% below the quote: within the pair's 5% cap but outside the
+    // 1% global tolerance, which still applies.
+    s.router.configure(&20_000, &19_400, &false, &false, &false);
+    s.whitelist(true, Some(500));
+    let pid = s.completed_payment(500);
+    let rid = s.request_in(pid, 500, &s.token_b);
+
+    let a_before = s.balance(&s.token_a, &s.customer);
+    s.approve_and_process(rid);
+    s.assert_fell_back(rid, 500, a_before);
+}
+
+#[test]
 fn test_fallback_when_router_cleared_after_request() {
     let s = setup();
     let pid = s.completed_payment(500);
