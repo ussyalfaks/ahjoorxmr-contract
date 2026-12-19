@@ -117,3 +117,98 @@ fn rotate_guardians() {
     c.pause_all(&vec![&env, new_g], &reason(&env));
     assert!(c.is_paused());
 }
+
+#[test]
+fn pause_and_resume_single_contract_with_quorum() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, g) = setup(&env, 2);
+    let approvers = vec![&env, g.get(0).unwrap(), g.get(1).unwrap()];
+    let target = Address::generate(&env);
+    let other = Address::generate(&env);
+
+    c.pause_contract(&approvers, &target, &reason(&env));
+    assert!(c.is_contract_paused(&target));
+    assert!(c.is_scoped_paused(&target));
+    assert!(!c.is_contract_paused(&other));
+    assert!(!c.is_paused());
+    assert_eq!(c.get_contract_pause_reason(&target), Some(reason(&env)));
+
+    c.resume_contract(&approvers, &target);
+    assert!(!c.is_contract_paused(&target));
+    assert_eq!(c.get_contract_pause_reason(&target), None);
+    assert_eq!(
+        c.try_resume_contract(&approvers, &target),
+        Err(Ok(PauseRegistryError::NotPaused.into()))
+    );
+}
+
+#[test]
+fn scoped_pause_uses_same_quorum_rules() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, g) = setup(&env, 2);
+    let target = Address::generate(&env);
+    let one = vec![&env, g.get(0).unwrap()];
+
+    assert_eq!(
+        c.try_pause_contract(&one, &target, &reason(&env)),
+        Err(Ok(PauseRegistryError::ThresholdNotMet.into()))
+    );
+    assert_eq!(
+        c.try_pause_contract(
+            &vec![&env, g.get(0).unwrap(), Address::generate(&env)],
+            &target,
+            &reason(&env)
+        ),
+        Err(Ok(PauseRegistryError::NotGuardian.into()))
+    );
+    let a = g.get(0).unwrap();
+    assert_eq!(
+        c.try_pause_contract(&vec![&env, a.clone(), a], &target, &reason(&env)),
+        Err(Ok(PauseRegistryError::DuplicateApprover.into()))
+    );
+    assert!(!c.is_contract_paused(&target));
+
+    let approvers = vec![&env, g.get(0).unwrap(), g.get(1).unwrap()];
+    c.pause_contract(&approvers, &target, &reason(&env));
+    assert_eq!(
+        c.try_pause_contract(&approvers, &target, &reason(&env)),
+        Err(Ok(PauseRegistryError::AlreadyPaused.into()))
+    );
+    assert_eq!(
+        c.try_resume_contract(&one, &target),
+        Err(Ok(PauseRegistryError::ThresholdNotMet.into()))
+    );
+    assert!(c.is_contract_paused(&target));
+}
+
+#[test]
+fn scoped_pause_requires_approver_auth() {
+    let env = Env::default();
+    let (c, g) = setup(&env, 1);
+    let target = Address::generate(&env);
+    assert!(c
+        .try_pause_contract(&vec![&env, g.get(0).unwrap()], &target, &reason(&env))
+        .is_err());
+    assert!(!c.is_contract_paused(&target));
+}
+
+#[test]
+fn scoped_pause_aliases_and_guardian_rotation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, g) = setup(&env, 1);
+    let target = Address::generate(&env);
+    let old = g.get(0).unwrap();
+    let new_g = Address::generate(&env);
+    c.set_guardians(&vec![&env, old.clone()], &vec![&env, new_g.clone()], &1);
+    assert_eq!(
+        c.try_pause_scoped(&vec![&env, old], &target, &reason(&env)),
+        Err(Ok(PauseRegistryError::NotGuardian.into()))
+    );
+    c.pause_scoped(&vec![&env, new_g.clone()], &target, &reason(&env));
+    assert!(c.is_scoped_paused(&target));
+    c.resume_scoped(&vec![&env, new_g], &target);
+    assert!(!c.is_scoped_paused(&target));
+}

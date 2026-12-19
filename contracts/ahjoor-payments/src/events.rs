@@ -287,6 +287,25 @@ pub struct SubscriptionTrialEnded {
     pub subscription_id: u32,
 }
 
+/// Event: Customer prepaid multiple subscription periods (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepaid {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub periods: u32,
+    pub amount_paid: i128,
+}
+
+/// Event: Unused prepaid balance refunded on subscription cancellation (#1266)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SubscriptionPrepayRefunded {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    pub amount: i128,
+}
+
 /// Event: Subscription plan changed with prorated credit applied to next charge
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -295,6 +314,17 @@ pub struct SubscriptionPlanChanged {
     pub old_plan: u32,
     pub new_plan: u32,
     pub prorated_credit: i128,
+}
+
+/// Event: Merchant scheduled a subscription plan price change, effective after the notice period (#1265)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PlanPriceChangeScheduled {
+    pub plan_id: u32,
+    pub merchant: Address,
+    pub old_amount: i128,
+    pub new_amount: i128,
+    pub effective_at: u64,
 }
 
 /// Event: Merchant settlement batch processed.
@@ -715,6 +745,36 @@ pub fn emit_subscription_trial_ended(e: &Env, subscription_id: u32) {
     SubscriptionTrialEnded { subscription_id }.publish(e);
 }
 
+pub fn emit_subscription_prepaid(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    periods: u32,
+    amount_paid: i128,
+) {
+    SubscriptionPrepaid {
+        subscription_id,
+        subscriber,
+        periods,
+        amount_paid,
+    }
+    .publish(e);
+}
+
+pub fn emit_subscription_prepay_refunded(
+    e: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    amount: i128,
+) {
+    SubscriptionPrepayRefunded {
+        subscription_id,
+        subscriber,
+        amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_subscription_plan_changed(
     e: &Env,
     subscription_id: u32,
@@ -727,6 +787,24 @@ pub fn emit_subscription_plan_changed(
         old_plan,
         new_plan,
         prorated_credit,
+    }
+    .publish(e);
+}
+
+pub fn emit_plan_price_change_scheduled(
+    e: &Env,
+    plan_id: u32,
+    merchant: Address,
+    old_amount: i128,
+    new_amount: i128,
+    effective_at: u64,
+) {
+    PlanPriceChangeScheduled {
+        plan_id,
+        merchant,
+        old_amount,
+        new_amount,
+        effective_at,
     }
     .publish(e);
 }
@@ -1296,6 +1374,17 @@ pub struct MerchantBanned {
     pub reason_hash: BytesN<32>,
 }
 
+/// Event: Merchant's dispute ratio exceeded the admin threshold (#1270)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MerchantDisputeRatioFlagged {
+    pub merchant: Address,
+    pub disputes: u32,
+    pub completed: u32,
+    pub ratio_bps: u32,
+    pub auto_suspended: bool,
+}
+
 /// Event: Banned merchant submitted an appeal
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -1337,6 +1426,18 @@ pub fn emit_merchant_banned(e: &Env, merchant: Address, reason_hash: BytesN<32>)
         reason_hash,
     }
     .publish(e);
+}
+
+pub fn emit_merchant_dispute_ratio_flagged(
+    e: &Env,
+    merchant: Address,
+    disputes: u32,
+    completed: u32,
+    ratio_bps: u32,
+    auto_suspended: bool,
+) {
+    MerchantDisputeRatioFlagged { merchant, disputes, completed, ratio_bps, auto_suspended }
+        .publish(e);
 }
 
 pub fn emit_appeal_submitted(e: &Env, merchant: Address, evidence_hash: BytesN<32>) {
@@ -2435,6 +2536,58 @@ pub fn emit_rolling_reserve_drawn(
     amount: i128,
 ) {
     RollingReserveDrawn { merchant, payment_id, token, amount }.publish(e);
+}
+
+/// #1269: Merchant opted in (bps > 0) or out (bps = 0) of refund reserve funding
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributionSet {
+    pub merchant: Address,
+    pub bps: u32,
+}
+
+pub fn emit_reserve_contribution_set(e: &Env, merchant: Address, bps: u32) {
+    ReserveContributionSet { merchant, bps }.publish(e);
+}
+
+/// #1269: Part of a settlement was deposited into the merchant's refund reserve
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributed {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_reserve_contributed(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    token: Address,
+    amount: i128,
+) {
+    ReserveContributed { payment_id, merchant, token, amount }.publish(e);
+}
+
+/// #1269: Refund reserve deposit failed; the settlement continued without it
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReserveContributionFailed {
+    pub payment_id: u32,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+pub fn emit_reserve_contribution_failed(
+    e: &Env,
+    payment_id: u32,
+    merchant: Address,
+    token: Address,
+    amount: i128,
+) {
+    ReserveContributionFailed { payment_id, merchant, token, amount }.publish(e);
 }
 
 /// #1051: Merchant refunded a settled payment

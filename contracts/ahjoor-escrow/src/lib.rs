@@ -22,6 +22,8 @@ const MAX_STATUS_HISTORY_ENTRIES: u32 = 20;
 const DEFAULT_REMINDER_WINDOW_SECONDS: u64 = 3_600;
 /// Default cap on a single buyer `extend_deadline` call: 30 days.
 const DEFAULT_MAX_DEADLINE_EXTENSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Default cap on a single mutual force-majeure hold: 30 days.
+const DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// Maximum number of escrow IDs accepted in one `emit_response_reminders` call.
 const MAX_REMINDER_BATCH_SIZE: u32 = 50;
 /// Upper bound on the keeper reward paid out of `auto_release_expired` (5%).
@@ -399,7 +401,7 @@ pub enum EscrowErrorExt5 {
     DuplicateTokenInAssetList = 39,
     /// Multi-asset escrow: each asset's amount must be positive.
     AssetAmountMustBePositive = 40,
-    /// Multi-asset escrow: the escrow is not in the Active status required for this action.
+    /// Multi-asset escrow: the escrow is not in an open status (Active or PartiallyReleased) for this action.
     MultiAssetEscrowNotActive = 41,
     /// Multi-asset escrow: only the buyer or arbiter may release the escrow.
     OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow = 42,
@@ -536,6 +538,39 @@ pub struct EscrowFeatureOpts {
     pub funding_deadline_ledgers: Option<u32>,
 }
 
+/// Optional inputs to `quote_escrow_costs`. Each field mirrors the input the
+/// matching call takes; `None` means the cost is not incurred.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCostOptions {
+    /// Per-escrow arbiter fee override in bps. `None` uses the protocol default.
+    pub arbiter_fee_bps: Option<u32>,
+    /// Creation bond the buyer would post (#797).
+    pub creation_bond: Option<i128>,
+    /// Amount the buyer would contribute to the insurance pool.
+    pub insurance_contribution: Option<i128>,
+}
+
+/// Read-only breakdown of the costs of an escrow, matching what creation,
+/// release and dispute verdicts actually charge.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCostQuote {
+    /// Escrowed principal.
+    pub amount: i128,
+    /// Protocol fee deducted from principal on a dispute verdict.
+    pub protocol_fee: i128,
+    /// Arbiter fee deducted from principal on a dispute verdict.
+    pub arbiter_fee: i128,
+    /// Insurance pool contribution, paid via `contribute_to_insurance`.
+    pub insurance_contribution: i128,
+    /// Creation bond held at creation and refunded on release.
+    pub creation_bond: i128,
+    /// Total transferred by the buyer up front:
+    /// `amount + creation_bond + insurance_contribution`.
+    pub total_due_at_creation: i128,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[contracttype]
 pub enum DisputeDefaultWinner {
@@ -648,8 +683,9 @@ pub struct AssetAllocation {
 }
 
 /// An escrow that locks several distinct tokens at once under one buyer/seller
-/// agreement. All assets move together: release and refund are all-or-nothing
-/// across every asset in `assets`.
+/// agreement. All assets move together: a partial release takes the same bps
+/// share of every asset in `assets`, and release, refund and dispute resolution
+/// settle the remaining balance of every asset together.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MultiAssetEscrow {
@@ -763,6 +799,16 @@ pub struct DeadlineProposal {
     pub proposer: Address,
     pub new_deadline: u64,
     pub proposed_at: u64,
+}
+
+/// Active mutual force-majeure hold. While present, the escrow's deadline clock is
+/// frozen at `started_at`; ending the hold shifts every frozen deadline forward.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForceMajeureHold {
+    pub started_at: u64,
+    /// Hard stop: the hold freezes the clock no further than this timestamp.
+    pub max_end: u64,
 }
 
 #[contracttype]
@@ -1184,6 +1230,10 @@ pub struct MilestoneInput {
     pub name: String,
     pub release_bps: u32,
     pub description_hash: BytesN<32>,
+    /// #1252: optional delivery deadline (unix seconds). `None` = no deadline.
+    pub deadline: Option<u64>,
+    /// #1252: bps of this milestone's payout forfeited to the buyer when submitted late.
+    pub late_penalty_bps: u32,
 }
 
 #[contracttype]
@@ -1205,10 +1255,18 @@ pub struct MilestoneState {
     pub status: MilestoneStateStatus,
     pub delivery_hash: Option<BytesN<32>>,
     pub rejection_hash: Option<BytesN<32>>,
+    /// #1252: optional delivery deadline (unix seconds). `None` = no deadline.
+    pub deadline: Option<u64>,
+    /// #1252: bps of the payout forfeited to the buyer if submitted after `deadline`.
+    pub late_penalty_bps: u32,
+    /// #1252: true when the latest submission landed after `deadline`.
+    pub submitted_late: bool,
 }
 
 const MAX_PROTOCOL_FEE_BPS: u32 = 200; // 2%
 const MAX_ARBITER_FEE_BPS: u32 = 1_000; // 10%
+/// Default admin cap on the buyer-chosen upfront advance (50% of escrowed amount).
+const DEFAULT_MAX_ADVANCE_BPS: u32 = 5_000;
 const DEFAULT_AMENDMENT_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60; // 7 days
 /// #420: Default veto cooldown — 7 days in seconds.
 const DEFAULT_VETO_COOLDOWN_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -1405,7 +1463,29 @@ mod oracle {
     }
 }
 
+/// #1248: DEX router. `swap` pulls `input_amount` of `input_token` from `from`
+/// (using the allowance granted to the router), reverts if the output would be
+/// below `min_output`, and sends the output to `recipient`.
+mod swap_router {
+    use soroban_sdk::{contractclient, Address, Env};
+
+    #[allow(dead_code)]
+    #[contractclient(name = "SwapRouterClient")]
+    pub trait SwapRouterInterface {
+        fn swap(
+            env: Env,
+            from: Address,
+            input_token: Address,
+            output_token: Address,
+            input_amount: i128,
+            min_output: i128,
+            recipient: Address,
+        ) -> i128;
+    }
+}
+
 mod events;
+mod reputation;
 
 #[contract]
 pub struct AhjoorEscrowContract;
@@ -3739,7 +3819,7 @@ impl AhjoorEscrowContract {
         let dispute = Dispute {
             escrow_id,
             reason: reason.clone(),
-            created_at: env.ledger().timestamp(),
+            created_at: Self::escrow_clock(&env, escrow_id),
             resolved: false,
             dispute_amount,
             timeout_seconds: escrow.extensions.dispute_timeout_seconds,
@@ -3754,7 +3834,7 @@ impl AhjoorEscrowContract {
         );
 
         // Record dispute deadline start timestamp for timeout tracking
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(&env, escrow_id);
         env.storage()
             .persistent()
             .set(&DataKey::DisputeDeadlineStart(escrow_id), &now);
@@ -4059,17 +4139,7 @@ impl AhjoorEscrowContract {
         let protocol_fee = full_protocol_fee - sponsored_fee;
 
         if protocol_fee > 0 {
-            let token = escrow.token.clone();
-            let mut accrued: i128 = env
-                .storage()
-                .instance()
-                .get(&DataKey2::AccruedFees(token.clone()))
-                .unwrap_or(0);
-            accrued = accrued.checked_add(protocol_fee).expect("AccruedFees overflow");
-            env.storage()
-                .instance()
-                .set(&DataKey2::AccruedFees(token.clone()), &accrued);
-            events::emit_protocol_fee_paid(env, escrow_id, protocol_fee, env.current_contract_address());
+            Self::route_protocol_fee(env, escrow_id, &escrow.token, protocol_fee);
             Self::record_bounty_disbursement(env, escrow_id, protocol_fee);
         }
 
@@ -4220,6 +4290,15 @@ impl AhjoorEscrowContract {
         if let Some(inspector) = escrow.extensions.inspector.clone() {
             Self::record_inspector_ruling(env, &inspector, true);
         }
+
+        // Report outright verdicts to the reputation registry (best-effort; a
+        // failed report never blocks resolution). A split verdict has no single
+        // winner or loser, so nothing is reported for it.
+        if buyer_percent == 100 {
+            reputation::report_outcome(env, &escrow.buyer, &escrow.seller);
+        } else if buyer_percent == 0 {
+            reputation::report_outcome(env, &escrow.seller, &escrow.buyer);
+        }
     }
 
     /// Returns true when an unresolved dispute has exceeded its timeout window.
@@ -4252,7 +4331,7 @@ impl AhjoorEscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         let effective_timeout = dispute.timeout_seconds.unwrap_or(default_timeout);
 
-        let elapsed = env.ledger().timestamp() - dispute.created_at;
+        let elapsed = Self::escrow_clock(&env, escrow_id).saturating_sub(dispute.created_at);
         if elapsed > effective_timeout {
             events::emit_dispute_escalated(&env, escrow_id, effective_timeout);
             return true;
@@ -4392,8 +4471,8 @@ impl AhjoorEscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         let effective_timeout = dispute.timeout_seconds.unwrap_or(default_timeout);
 
-        // Check if deadline has passed
-        let now = env.ledger().timestamp();
+        // Check if deadline has passed (force-majeure hold time is excluded)
+        let now = Self::escrow_clock(&env, escrow_id);
         let elapsed = now.saturating_sub(deadline_start);
         // The timeout must have strictly passed, not merely been reached.
         if elapsed <= effective_timeout {
@@ -4660,7 +4739,7 @@ impl AhjoorEscrowContract {
         {
             env.storage().persistent().set(
                 &DataKey::DisputeDeadlineStart(escrow_id),
-                &env.ledger().timestamp(),
+                &Self::escrow_clock(&env, escrow_id),
             );
         }
         events::emit_arbiter_recused(&env, escrow_id, arbiter, new_arbiter, reason_hash);
@@ -4722,6 +4801,119 @@ impl AhjoorEscrowContract {
             .instance()
             .get(&DataKey3::KeeperRewardBps)
             .unwrap_or(DEFAULT_KEEPER_REWARD_BPS)
+    }
+
+    /// Admin sets the maximum upfront advance a buyer may request (bps of escrow amount).
+    /// Must be below 10 000 so the escrow always retains a balance after the advance.
+    pub fn set_max_advance_bps(env: Env, admin: Address, bps: u32) {
+        Self::require_admin(&env, &admin);
+        if bps >= 10_000 {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+        }
+        env.storage().instance().set(&DataKey3::MaxAdvanceBps, &bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_max_advance_bps(env: Env) -> u32 {
+        Self::max_advance_bps(&env)
+    }
+
+    fn max_advance_bps(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxAdvanceBps)
+            .unwrap_or(DEFAULT_MAX_ADVANCE_BPS)
+    }
+
+    /// Create an escrow whose seller may claim an upfront advance on acceptance.
+    /// `advance_bps` is the advance as bps of the escrowed amount; 0 means no advance.
+    pub fn create_escrow_with_advance(
+        env: Env,
+        buyer: Address,
+        request: EscrowCreateRequest,
+        advance_bps: u32,
+    ) -> u32 {
+        Self::require_not_paused(&env);
+        buyer.require_auth();
+
+        if advance_bps > Self::max_advance_bps(&env) {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+        }
+
+        let escrow_id = Self::create_escrow_core(&env, &buyer, request);
+        if advance_bps > 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey3::EscrowAdvanceBps(escrow_id), &advance_bps);
+            env.storage().persistent().extend_ttl(
+                &DataKey3::EscrowAdvanceBps(escrow_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+        escrow_id
+    }
+
+    /// Seller accepts the escrow. If the buyer configured an advance, it is released
+    /// to the seller now and deducted from `escrow.amount`, so subsequent refunds and
+    /// dispute splits only apply to the remaining balance.
+    pub fn accept_escrow(env: Env, seller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        seller.require_auth();
+
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if escrow.seller != seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlySellerCanAcceptEscrow);
+        }
+        if !Self::is_open_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowError::EscrowIsNotActive);
+        }
+        Self::require_unlocked(&env, &escrow);
+
+        let advance_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::EscrowAdvanceBps(escrow_id))
+            .unwrap_or(0);
+        if advance_bps == 0 {
+            panic_with_error!(&env, EscrowErrorExt5::NoAdvanceConfigured);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::AdvanceReleased(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceAlreadyReleased);
+        }
+
+        let advance = (escrow.amount as u128 * advance_bps as u128 / 10_000) as i128;
+        if advance > 0 {
+            Self::transfer_to_sellers(&env, &escrow, advance, escrow_id);
+        }
+        escrow.amount -= advance;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::AdvanceReleased(escrow_id), &advance);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::AdvanceReleased(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Self::save_escrow(&env, escrow_id, &escrow);
+
+        events::emit_advance_released(&env, escrow_id, seller, advance, escrow.amount);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     /// Configure oracle address and max accepted price age (seconds). Admin only.
@@ -5227,16 +5419,7 @@ impl AhjoorEscrowContract {
         let returned = sponsorship.amount - covered;
 
         if covered > 0 {
-            let mut accrued: i128 = env
-                .storage()
-                .instance()
-                .get(&DataKey2::AccruedFees(token.clone()))
-                .unwrap_or(0);
-            accrued = accrued.checked_add(covered).expect("AccruedFees overflow");
-            env.storage()
-                .instance()
-                .set(&DataKey2::AccruedFees(token.clone()), &accrued);
-            events::emit_protocol_fee_paid(env, escrow_id, covered, env.current_contract_address());
+            Self::route_protocol_fee(env, escrow_id, token, covered);
         }
         if returned > 0 {
             let client = token::Client::new(env, token);
@@ -5254,6 +5437,31 @@ impl AhjoorEscrowContract {
         covered
     }
 
+    /// #1247: Routes `amount` of protocol fee earned on `escrow_id`. With a fee
+    /// treasury configured it is transferred there now; otherwise it accrues for
+    /// `withdraw_fees`.
+    fn route_protocol_fee(env: &Env, escrow_id: u32, token: &Address, amount: i128) {
+        let this = env.current_contract_address();
+        match env.storage().instance().get::<DataKey3, Address>(&DataKey3::FeeTreasury) {
+            Some(treasury) => {
+                token::Client::new(env, token).transfer(&this, &treasury, &amount);
+                events::emit_protocol_fee_paid(env, escrow_id, amount, treasury);
+            }
+            None => {
+                let mut accrued: i128 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey2::AccruedFees(token.clone()))
+                    .unwrap_or(0);
+                accrued = accrued.checked_add(amount).expect("AccruedFees overflow");
+                env.storage()
+                    .instance()
+                    .set(&DataKey2::AccruedFees(token.clone()), &accrued);
+                events::emit_protocol_fee_paid(env, escrow_id, amount, this);
+            }
+        }
+    }
+
     /// Settles a sponsorship on release: the fee at the current rate is taken
     /// from the sponsorship so the seller receives the full amount.
     fn settle_fee_sponsorship_on_release(env: &Env, escrow_id: u32, token: &Address) {
@@ -5268,6 +5476,28 @@ impl AhjoorEscrowContract {
     /// cancelled or fully refunded.
     fn refund_fee_sponsorship(env: &Env, escrow_id: u32, token: &Address) {
         Self::consume_fee_sponsorship(env, escrow_id, token, 0);
+    }
+
+    /// #1247: Admin sets (or clears with `None`) the ahjoor-treasury contract that
+    /// receives protocol fees. When set, fees are transferred to it at release time
+    /// instead of accruing for `withdraw_fees`.
+    pub fn set_fee_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetFeeTreasury);
+
+        match treasury {
+            Some(treasury) => env.storage().instance().set(&DataKey3::FeeTreasury, &treasury),
+            None => env.storage().instance().remove(&DataKey3::FeeTreasury),
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1247: Get the configured fee treasury, if any.
+    pub fn get_fee_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::FeeTreasury)
     }
 
     /// Get accumulated protocol fees for a given token.
@@ -5391,7 +5621,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowError::EscrowIsNotActive);
         }
 
-        if env.ledger().timestamp() <= escrow.deadline {
+        if Self::escrow_clock(&env, escrow_id) <= escrow.deadline {
             panic_with_error!(&env, EscrowErrorExt::EscrowHasNotExpiredYet);
         }
 
@@ -5502,6 +5732,8 @@ impl AhjoorEscrowContract {
         if caller != escrow.buyer && caller != escrow.seller {
             panic_with_error!(&env, EscrowErrorExt::OnlyBuyerOrSellerCanAcceptDeadlineExtension);
         }
+
+        Self::require_not_on_force_majeure_hold(&env, escrow_id);
 
         if escrow.status == EscrowStatus::Disputed || Self::is_terminal_escrow_status(escrow.status)
         {
@@ -5747,6 +5979,7 @@ impl AhjoorEscrowContract {
             if deadline <= now {
                 panic_with_error!(&env, EscrowError::InvalidDeadline);
             }
+            Self::require_not_on_force_majeure_hold(&env, escrow_id);
         }
 
         let mut escrow: Escrow = env
@@ -6866,6 +7099,99 @@ impl AhjoorEscrowContract {
         }
     }
 
+    /// #1248: Admin sets the DEX router used to swap release payouts.
+    pub fn set_swap_router(env: Env, admin: Address, router: Address) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetSwapRouter);
+
+        env.storage().instance().set(&DataKey3::SwapRouter, &router);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1248: Get the configured swap router.
+    pub fn get_swap_router(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey3::SwapRouter)
+    }
+
+    /// #1248: Admin sets the max slippage (bps) tolerated on release swaps.
+    pub fn set_max_swap_slippage_bps(env: Env, admin: Address, max_bps: u32) {
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::require_stored_admin(&env, &admin, EscrowErrorExt6::OnlyAdminCanSetSwapRouter);
+        if max_bps > 10_000 {
+            panic_with_error!(&env, EscrowErrorExt6::SwapSlippageBpsOutOfRange);
+        }
+
+        env.storage().instance().set(&DataKey3::MaxSwapSlippageBps, &max_bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1248: Get the max swap slippage in bps (0 when unset).
+    pub fn get_max_swap_slippage_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxSwapSlippageBps)
+            .unwrap_or(0)
+    }
+
+    /// #1248: Seller sets the token their release payout is swapped into.
+    /// Passing the escrow's own token clears the preference. Non-default tokens
+    /// must pass the whitelist and have their swap pair allowlisted.
+    pub fn set_preferred_payout_token(env: Env, seller: Address, escrow_id: u32, token: Address) {
+        Self::require_not_paused(&env);
+        seller.require_auth();
+
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+        if seller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt6::OnlySellerCanSetPayoutToken);
+        }
+        if !Self::is_open_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowError::EscrowIsNotActive);
+        }
+
+        let key = DataKey3::PreferredPayoutToken(escrow_id);
+        if token == escrow.token {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::require_token_allowed(&env, &token);
+            let swap_pair_allowed = env
+                .storage()
+                .instance()
+                .get::<DataKey, Address>(&DataKey::TokenWhitelistContract)
+                .map(|wl| {
+                    TokenWhitelistClient::new(&env, &wl)
+                        .is_swap_pair_allowed(&escrow.token, &token)
+                })
+                .unwrap_or(false);
+            if !swap_pair_allowed {
+                panic_with_error!(&env, EscrowErrorExt6::PayoutTokenSwapPairNotAllowed);
+            }
+
+            env.storage().persistent().set(&key, &token);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+
+        events::emit_preferred_payout_token_set(&env, escrow_id, seller, token);
+    }
+
+    /// #1248: Get the seller's preferred payout token for an escrow, if any.
+    pub fn get_preferred_payout_token(env: Env, escrow_id: u32) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::PreferredPayoutToken(escrow_id))
+    }
+
     pub fn pause_contract(env: Env, admin: Address, reason: String) {
         Self::require_or_bootstrap_admin(&env, &admin);
 
@@ -6911,6 +7237,17 @@ impl AhjoorEscrowContract {
 
     pub fn get_pause_registry(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey3::PauseRegistry)
+    }
+
+    /// Admin: set (or clear) the optional `ahjoor-common` reputation registry.
+    /// Once set, each dispute outcome is reported to it on a best-effort basis.
+    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        reputation::set_registry(&env, &registry);
+    }
+
+    pub fn get_reputation_registry(env: Env) -> Option<Address> {
+        reputation::registry(&env)
     }
 
     pub fn get_pause_reason(env: Env) -> String {
@@ -7411,7 +7748,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey::LastBuyerAction(escrow_id))
             .unwrap_or(escrow.created_at);
 
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(&env, escrow_id);
         let inactivity_seconds = now.saturating_sub(last_action);
 
         if inactivity_seconds < escrow.extensions.buyer_inactivity_secs {
@@ -8385,7 +8722,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt3::OnlySolverCanSubmitMilestones);
         }
 
-        let current_time = env.ledger().timestamp();
+        let current_time = Self::escrow_clock(&env, escrow_id);
         if current_time > escrow.deadline {
             panic_with_error!(&env, EscrowErrorExt3::SubmissionDeadlineHasPassed);
         }
@@ -9459,6 +9796,8 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerCanExtendDeadline);
         }
 
+        Self::require_not_on_force_majeure_hold(&env, escrow_id);
+
         // Reject terminal escrows.
         if Self::is_terminal_escrow_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt::EscrowAlreadyTerminal);
@@ -9570,6 +9909,132 @@ impl AhjoorEscrowContract {
             .instance()
             .get(&DataKey3::MaxDeadlineExtensionSeconds)
             .unwrap_or(DEFAULT_MAX_DEADLINE_EXTENSION_SECONDS)
+    }
+
+    // -------------------------------------------------------------------------
+    // Mutual force-majeure hold
+    // -------------------------------------------------------------------------
+
+    /// Place an escrow on a mutual force-majeure hold. Both the buyer and the
+    /// seller must authorize the call. While held, the auto-release, inactivity
+    /// and dispute timeout clocks do not advance. The hold freezes the clock for
+    /// at most the admin-configured cap (`MaxForceMajeureHoldSeconds`).
+    pub fn place_force_majeure_hold(env: Env, buyer: Address, seller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        buyer.require_auth();
+        seller.require_auth();
+
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if buyer != escrow.buyer || seller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyEscrowPartiesCanPlaceForceMajeureHold);
+        }
+        if Self::is_terminal_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt::EscrowAlreadyTerminal);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::ForceMajeureHoldAlreadyActive);
+        }
+
+        let max_hold: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey3::MaxForceMajeureHoldSeconds)
+            .unwrap_or(DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS);
+        let now = env.ledger().timestamp();
+        let hold = ForceMajeureHold {
+            started_at: now,
+            max_end: now.saturating_add(max_hold),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::ForceMajeureHold(escrow_id), &hold);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::ForceMajeureHold(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_force_majeure_hold_started(&env, escrow_id, now, hold.max_end);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// End an active force-majeure hold. Either the buyer or the seller may end it.
+    /// Every frozen deadline (escrow deadline, inactivity clock, dispute clock and
+    /// pending deadline proposals) is extended by the time the hold was active.
+    /// If the hold outlived its cap, only the capped duration is applied.
+    pub fn end_force_majeure_hold(env: Env, caller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if caller != escrow.buyer && caller != escrow.seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanEndForceMajeureHold);
+        }
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::NoActiveForceMajeureHold);
+        }
+
+        let held = Self::force_majeure_held_seconds(&env, escrow_id);
+        Self::shift_deadlines_after_hold(&env, escrow_id, &mut escrow, held);
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::ForceMajeureHold(escrow_id));
+        Self::save_escrow(&env, escrow_id, &escrow);
+
+        events::emit_force_majeure_hold_ended(&env, escrow_id, env.ledger().timestamp(), held);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin sets the maximum length (seconds) of a single force-majeure hold.
+    pub fn set_max_force_majeure_hold(env: Env, admin: Address, max_seconds: u64) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        if max_seconds == 0 {
+            panic_with_error!(&env, EscrowErrorExt::TimeoutMustBePositive);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey3::MaxForceMajeureHoldSeconds, &max_seconds);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Read the configured maximum length (seconds) of a force-majeure hold.
+    pub fn get_max_force_majeure_hold(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxForceMajeureHoldSeconds)
+            .unwrap_or(DEFAULT_MAX_FORCE_MAJEURE_HOLD_SECONDS)
     }
 
     // --- Internal Helpers ---
@@ -9760,6 +10225,126 @@ impl AhjoorEscrowContract {
         }
     }
 
+    /// Panics with `err` unless `admin` is the stored contract admin.
+    fn require_stored_admin(env: &Env, admin: &Address, err: EscrowErrorExt6) {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if admin != &stored_admin {
+            panic_with_error!(env, err);
+        }
+    }
+
+    /// #1248: Pays `amount` of `escrow.token` to `recipient`. If the seller has a
+    /// preferred payout token and a swap router is configured, the payout is swapped
+    /// under a slippage guard. Any swap failure (router revert, pair no longer
+    /// allowlisted, output below minimum) falls back to paying `escrow.token`.
+    /// Either outcome emits an event.
+    fn pay_seller_share(env: &Env, escrow: &Escrow, escrow_id: u32, recipient: &Address, amount: i128) {
+        let escrow_token = token::Client::new(env, &escrow.token);
+        let this = env.current_contract_address();
+
+        let preferred: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::PreferredPayoutToken(escrow_id));
+        let router: Option<Address> = env.storage().instance().get(&DataKey3::SwapRouter);
+        let (output_token, router) = match (preferred, router) {
+            (Some(output_token), Some(router)) => (output_token, router),
+            _ => {
+                escrow_token.transfer(&this, recipient, &amount);
+                return;
+            }
+        };
+
+        // Swap-pair allowlist is re-checked at release time, since it may have changed
+        // since the seller set the preference. A pair cap tightens the global cap (as in payments).
+        let mut max_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey3::MaxSwapSlippageBps)
+            .unwrap_or(0);
+        let pair_allowed = match env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::TokenWhitelistContract)
+        {
+            Some(wl_addr) => {
+                let wl = TokenWhitelistClient::new(env, &wl_addr);
+                if wl.is_swap_pair_allowed(&escrow.token, &output_token) {
+                    if let Some(pair_max) = wl.get_swap_pair_max_slippage(&escrow.token, &output_token) {
+                        if pair_max < max_bps {
+                            max_bps = pair_max;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !pair_allowed {
+            Self::fall_back_payout(env, escrow, escrow_id, recipient, amount, "SwapPairNotAllowed");
+            return;
+        }
+
+        let min_output = amount * (10_000 - max_bps as i128) / 10_000;
+        // Allowance lets the router pull exactly `amount`; it is cleared on fallback.
+        let expiry = env.ledger().sequence() + 1;
+        escrow_token.approve(&this, &router, &amount, &expiry);
+
+        let router_client = swap_router::SwapRouterClient::new(env, &router);
+        match router_client.try_swap(&this, &escrow.token, &output_token, &amount, &min_output, recipient) {
+            Ok(Ok(output_amount)) => {
+                // The router is trusted to enforce `min_output`; a violation means it is
+                // misbehaving and has already paid out, so abort the whole release.
+                if output_amount < min_output {
+                    panic!("Swap output below minimum");
+                }
+                events::emit_payout_swapped(
+                    env,
+                    escrow_id,
+                    recipient.clone(),
+                    escrow.token.clone(),
+                    output_token,
+                    amount,
+                    output_amount,
+                );
+            }
+            _ => {
+                escrow_token.approve(&this, &router, &0, &expiry);
+                Self::fall_back_payout(env, escrow, escrow_id, recipient, amount, "SwapFailed");
+            }
+        }
+    }
+
+    /// #1248: Pays the original escrow token and emits a fallback event with `reason`.
+    fn fall_back_payout(
+        env: &Env,
+        escrow: &Escrow,
+        escrow_id: u32,
+        recipient: &Address,
+        amount: i128,
+        reason: &str,
+    ) {
+        token::Client::new(env, &escrow.token).transfer(
+            &env.current_contract_address(),
+            recipient,
+            &amount,
+        );
+        events::emit_payout_swap_fallback(
+            env,
+            escrow_id,
+            recipient.clone(),
+            escrow.token.clone(),
+            amount,
+            Symbol::new(env, reason),
+        );
+    }
+
     fn require_unlocked(env: &Env, escrow: &Escrow) {
         if let Some(lock_until) = escrow.extensions.min_lock_until {
             if env.ledger().timestamp() < lock_until {
@@ -9823,7 +10408,7 @@ impl AhjoorEscrowContract {
         if escrow.sellers.len() <= 1 {
             // Pay current receipt holder if present, otherwise seller
             let recipient = Self::get_receipt_holder(env, escrow_id).unwrap_or(escrow.seller.clone());
-            client.transfer(&env.current_contract_address(), &recipient, &total);
+            Self::pay_seller_share(env, escrow, escrow_id, &recipient, total);
             events::emit_escrow_released(env, escrow_id, recipient.clone(), total);
             return;
         }
@@ -9859,7 +10444,8 @@ impl AhjoorEscrowContract {
                 .get::<_, Address>(&DataKey2::SellerShareDelegate(escrow_id, first_addr.clone()))
                 .unwrap_or(first_addr.clone());
             
-            client.transfer(&env.current_contract_address(), &recipient, &first_share);
+            // #1248: the primary seller's share is the one eligible for a preferred-token swap.
+            Self::pay_seller_share(env, escrow, escrow_id, &recipient, first_share);
             distributions.push_back((recipient, first_share));
         }
         
@@ -9976,30 +10562,48 @@ impl AhjoorEscrowContract {
     fn transfer_multi_asset_to_sellers(env: &Env, escrow: &MultiAssetEscrow) {
         for i in 0..escrow.assets.len() {
             let asset = escrow.assets.get(i).unwrap();
-            let client = token::Client::new(env, &asset.token);
-
-            if escrow.sellers.len() <= 1 {
-                let recipient = escrow.sellers.get(0).unwrap().0;
-                client.transfer(&env.current_contract_address(), &recipient, &asset.amount);
-                continue;
-            }
-
-            let mut distributed: i128 = 0;
-            for j in 1..escrow.sellers.len() {
-                let (addr, bps) = escrow.sellers.get(j).unwrap();
-                let share = (asset.amount * bps as i128) / 10_000;
-                if share > 0 {
-                    client.transfer(&env.current_contract_address(), &addr, &share);
-                }
-                distributed += share;
-            }
-
-            let (first_seller, _) = escrow.sellers.get(0).unwrap();
-            let first_share = asset.amount - distributed;
-            if first_share > 0 {
-                client.transfer(&env.current_contract_address(), &first_seller, &first_share);
-            }
+            Self::transfer_amount_to_sellers(env, &asset.token, asset.amount, &escrow.sellers);
         }
+    }
+
+    /// Split `amount` of `token` from the contract across `sellers` by bps share.
+    /// The first seller absorbs integer-division dust.
+    fn transfer_amount_to_sellers(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+        sellers: &Vec<(Address, u32)>,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+        let client = token::Client::new(env, token);
+
+        if sellers.len() <= 1 {
+            let recipient = sellers.get(0).unwrap().0;
+            client.transfer(&env.current_contract_address(), &recipient, &amount);
+            return;
+        }
+
+        let mut distributed: i128 = 0;
+        for j in 1..sellers.len() {
+            let (addr, bps) = sellers.get(j).unwrap();
+            let share = (amount * bps as i128) / 10_000;
+            if share > 0 {
+                client.transfer(&env.current_contract_address(), &addr, &share);
+            }
+            distributed += share;
+        }
+
+        let (first_seller, _) = sellers.get(0).unwrap();
+        let first_share = amount - distributed;
+        if first_share > 0 {
+            client.transfer(&env.current_contract_address(), &first_seller, &first_share);
+        }
+    }
+
+    fn is_open_multi_asset_status(status: EscrowStatus) -> bool {
+        matches!(status, EscrowStatus::Active | EscrowStatus::PartiallyReleased)
     }
 
     fn next_receipt_id(env: &Env) -> u32 {
@@ -10299,13 +10903,103 @@ impl AhjoorEscrowContract {
         events::emit_escrow_auto_renewed(env, old_escrow_id, new_escrow_id, renewals_remaining);
     }
 
+    /// Seconds of the escrow's force-majeure hold elapsed as of now, capped at the
+    /// hold's `max_end`. Zero when the escrow is not on hold.
+    fn force_majeure_held_seconds(env: &Env, escrow_id: u32) -> u64 {
+        match env
+            .storage()
+            .persistent()
+            .get::<_, ForceMajeureHold>(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            Some(hold) => env
+                .ledger()
+                .timestamp()
+                .min(hold.max_end)
+                .saturating_sub(hold.started_at),
+            None => 0,
+        }
+    }
+
+    /// The escrow's deadline clock: wall-clock time minus any force-majeure hold time.
+    /// Auto-release, inactivity and dispute timeouts are evaluated against this clock,
+    /// so they do not advance while the escrow is on hold.
+    fn escrow_clock(env: &Env, escrow_id: u32) -> u64 {
+        env.ledger()
+            .timestamp()
+            .saturating_sub(Self::force_majeure_held_seconds(env, escrow_id))
+    }
+
+    fn require_not_on_force_majeure_hold(env: &Env, escrow_id: u32) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::ForceMajeureHold(escrow_id))
+        {
+            panic_with_error!(env, EscrowErrorExt5::CannotChangeDeadlineWhileOnForceMajeureHold);
+        }
+    }
+
+    /// Extend every deadline frozen by a hold by `held` seconds. Covers the escrow
+    /// deadline, the inactivity clock, the dispute clock and pending deadline proposals.
+    fn shift_deadlines_after_hold(env: &Env, escrow_id: u32, escrow: &mut Escrow, held: u64) {
+        if held == 0 {
+            return;
+        }
+
+        escrow.deadline = escrow.deadline.saturating_add(held);
+
+        let last_action_key = DataKey::LastBuyerAction(escrow_id);
+        if let Some(last_action) = env.storage().persistent().get::<_, u64>(&last_action_key) {
+            env.storage()
+                .persistent()
+                .set(&last_action_key, &last_action.saturating_add(held));
+        }
+
+        let dispute_start_key = DataKey::DisputeDeadlineStart(escrow_id);
+        if let Some(start) = env.storage().persistent().get::<_, u64>(&dispute_start_key) {
+            env.storage()
+                .persistent()
+                .set(&dispute_start_key, &start.saturating_add(held));
+        }
+
+        let dispute_key = DataKey::Dispute(escrow_id);
+        if let Some(mut dispute) = env.storage().persistent().get::<_, Dispute>(&dispute_key) {
+            dispute.created_at = dispute.created_at.saturating_add(held);
+            env.storage().persistent().set(&dispute_key, &dispute);
+        }
+
+        let deadline_proposal_key = DataKey::DeadlineProposal(escrow_id);
+        if let Some(mut proposal) = env
+            .storage()
+            .persistent()
+            .get::<_, DeadlineProposal>(&deadline_proposal_key)
+        {
+            proposal.new_deadline = proposal.new_deadline.saturating_add(held);
+            env.storage()
+                .persistent()
+                .set(&deadline_proposal_key, &proposal);
+        }
+
+        let amendment_key = DataKey2::AmendmentProposal(escrow_id);
+        if let Some(mut proposal) = env
+            .storage()
+            .persistent()
+            .get::<_, AmendmentProposal>(&amendment_key)
+        {
+            if let Some(new_deadline) = proposal.new_deadline {
+                proposal.new_deadline = Some(new_deadline.saturating_add(held));
+                env.storage().persistent().set(&amendment_key, &proposal);
+            }
+        }
+    }
+
     /// Update the LastBuyerAction timestamp for inactivity tracking (#150).
     /// Only records when inactivity release is enabled for the escrow.
     fn update_last_buyer_action(env: &Env, escrow: &Escrow) {
         if escrow.extensions.buyer_inactivity_secs == 0 {
             return;
         }
-        let now = env.ledger().timestamp();
+        let now = Self::escrow_clock(env, escrow.id);
         env.storage()
             .persistent()
             .set(&DataKey::LastBuyerAction(escrow.id), &now);
@@ -11127,6 +11821,19 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowError::EscrowAmountMustBePositive);
         }
 
+        // #1252: validate optional per-milestone deadlines and late penalties.
+        for i in 0..milestones.len() {
+            let m = milestones.get(i).unwrap();
+            if let Some(milestone_deadline) = m.deadline {
+                if milestone_deadline <= env.ledger().timestamp() {
+                    panic_with_error!(&env, EscrowError::DeadlineMustBeFuture);
+                }
+            }
+            if m.late_penalty_bps > 10_000 {
+                panic_with_error!(&env, EscrowErrorExt3::PenaltyCannotExceed10000Bps);
+            }
+        }
+
         let request = EscrowCreateRequest {
             seller,
             arbiter,
@@ -11162,6 +11869,9 @@ impl AhjoorEscrowContract {
                 status: MilestoneStateStatus::Pending,
                 delivery_hash: None,
                 rejection_hash: None,
+                deadline: m.deadline,
+                late_penalty_bps: m.late_penalty_bps,
+                submitted_late: false,
             });
         }
 
@@ -11222,6 +11932,11 @@ impl AhjoorEscrowContract {
         state.status = MilestoneStateStatus::Submitted;
         state.delivery_hash = Some(delivery_hash.clone());
         state.rejection_hash = None;
+        // #1252: late submissions are accepted but flagged for the penalty at approval.
+        state.submitted_late = match state.deadline {
+            Some(milestone_deadline) => env.ledger().timestamp() > milestone_deadline,
+            None => false,
+        };
         states.set(milestone_index, state);
 
         env.storage()
@@ -11278,7 +11993,7 @@ impl AhjoorEscrowContract {
 
         // Calculate release amount using bps; final milestone gets remainder
         let is_last = milestone_index == states.len() - 1;
-        let amount_released = if is_last {
+        let gross_amount = if is_last {
             // Sum already-released amounts to compute remainder
             let mut already_released: i128 = 0;
             for i in 0..states.len() - 1 {
@@ -11292,12 +12007,28 @@ impl AhjoorEscrowContract {
             escrow.amount * state.release_bps as i128 / 10_000
         };
 
+        // #1252: a late submission forfeits `late_penalty_bps` of the payout back to the buyer.
+        let penalty_bps = state.late_penalty_bps;
+        let penalty_amount = if state.submitted_late {
+            gross_amount * penalty_bps as i128 / 10_000
+        } else {
+            0
+        };
+        let amount_released = gross_amount - penalty_amount;
+
         let token_client = token::Client::new(&env, &escrow.token);
         token_client.transfer(
             &env.current_contract_address(),
             &escrow.seller,
             &amount_released,
         );
+        if penalty_amount > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &escrow.buyer,
+                &penalty_amount,
+            );
+        }
 
         state.status = MilestoneStateStatus::Approved;
         states.set(milestone_index, state);
@@ -11329,6 +12060,15 @@ impl AhjoorEscrowContract {
         }
 
         events::emit_milestone_approved(&env, escrow_id, milestone_index, amount_released);
+        if penalty_amount > 0 {
+            events::emit_milestone_late_penalty_applied(
+                &env,
+                escrow_id,
+                milestone_index,
+                penalty_bps,
+                penalty_amount,
+            );
+        }
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -11805,8 +12545,8 @@ impl AhjoorEscrowContract {
 
     /// Create an escrow that locks several distinct tokens at once under one
     /// buyer/seller agreement. Funds for every asset in `assets` are pulled
-    /// from the buyer immediately. Release and refund act on all assets
-    /// together (all-or-nothing settlement).
+    /// from the buyer immediately. Partial release, release, refund and dispute
+    /// resolution act on all assets together.
     ///
     /// `sellers` must be empty (single-seller mode, wrapped at 10 000 bps) or
     /// a list of up to 5 `(address, bps)` pairs summing to exactly 10 000 bps.
@@ -11924,7 +12664,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::MultiAssetEscrow(escrow_id))
             .expect("Multi-asset escrow not found");
 
-        if escrow.status != EscrowStatus::Active {
+        if !Self::is_open_multi_asset_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
         }
         if caller != escrow.buyer && caller != escrow.arbiter {
@@ -11963,7 +12703,7 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::MultiAssetEscrow(escrow_id))
             .expect("Multi-asset escrow not found");
 
-        if escrow.status != EscrowStatus::Active {
+        if !Self::is_open_multi_asset_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
         }
         if caller != escrow.buyer && caller != escrow.arbiter {
@@ -11996,6 +12736,176 @@ impl AhjoorEscrowContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    /// Release `release_bps` (1–10 000) of every asset in a multi-asset escrow to
+    /// its seller(s). Each asset's released share is `amount * release_bps / 10_000`
+    /// (rounded down, so any remainder stays escrowed) and is split across sellers
+    /// the same way as a full release. Callable by the buyer or the arbiter. The
+    /// escrow becomes `Released` once every asset is fully paid out.
+    pub fn partial_release_multi_asset(env: Env, caller: Address, escrow_id: u32, release_bps: u32) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if !Self::is_open_multi_asset_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
+        }
+        if caller != escrow.buyer && caller != escrow.arbiter {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow);
+        }
+        if release_bps == 0 || release_bps > 10_000 {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetReleaseBpsOutOfRange);
+        }
+
+        let mut fully_paid = true;
+        for i in 0..escrow.assets.len() {
+            let mut asset = escrow.assets.get(i).unwrap();
+            let release_amount = asset.amount * release_bps as i128 / 10_000;
+            Self::transfer_amount_to_sellers(&env, &asset.token, release_amount, &escrow.sellers);
+            asset.amount -= release_amount;
+            if asset.amount > 0 {
+                fully_paid = false;
+            }
+            escrow.assets.set(i, asset);
+        }
+
+        escrow.status = if fully_paid {
+            EscrowStatus::Released
+        } else {
+            EscrowStatus::PartiallyReleased
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_escrow_partially_released(&env, escrow_id, release_bps);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Open a dispute on a multi-asset escrow, freezing it until the arbiter
+    /// resolves it with `resolve_multi_asset_dispute`. Callable by the buyer or
+    /// any of the escrow's sellers.
+    pub fn dispute_multi_asset_escrow(env: Env, caller: Address, escrow_id: u32, reason: String) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if !Self::is_open_multi_asset_status(escrow.status) {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotActive);
+        }
+
+        let mut is_party = caller == escrow.buyer;
+        for i in 0..escrow.sellers.len() {
+            if escrow.sellers.get(i).unwrap().0 == caller {
+                is_party = true;
+            }
+        }
+        if !is_party {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanDisputeMultiAssetEscrow);
+        }
+
+        let old_status = escrow.status;
+        escrow.status = EscrowStatus::Disputed;
+        Self::update_dispute_count(&env, old_status, escrow.status);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_escrow_disputed(&env, escrow_id, caller, reason);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Arbiter resolves a disputed multi-asset escrow. `buyer_percent` (0–100) of
+    /// every asset's remaining balance goes to the buyer (rounded down); the rest
+    /// is split across sellers by bps, with dust going to the first seller.
+    pub fn resolve_multi_asset_dispute(
+        env: Env,
+        arbiter: Address,
+        escrow_id: u32,
+        buyer_percent: u32,
+        rationale_hash: BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        arbiter.require_auth();
+
+        if buyer_percent > 100 {
+            panic_with_error!(&env, EscrowErrorExt::BuyerPercentMustBeBetween0And100);
+        }
+
+        let mut escrow: MultiAssetEscrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::MultiAssetEscrow(escrow_id))
+            .expect("Multi-asset escrow not found");
+
+        if escrow.status != EscrowStatus::Disputed {
+            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotDisputed);
+        }
+        if arbiter != escrow.arbiter {
+            panic_with_error!(&env, EscrowErrorExt5::OnlyArbiterCanResolveMultiAssetDispute);
+        }
+
+        for i in 0..escrow.assets.len() {
+            let asset = escrow.assets.get(i).unwrap();
+            let buyer_share = asset.amount * buyer_percent as i128 / 100;
+            if buyer_share > 0 {
+                let client = token::Client::new(&env, &asset.token);
+                client.transfer(&env.current_contract_address(), &escrow.buyer, &buyer_share);
+            }
+            Self::transfer_amount_to_sellers(
+                &env,
+                &asset.token,
+                asset.amount - buyer_share,
+                &escrow.sellers,
+            );
+        }
+
+        let old_status = escrow.status;
+        escrow.status = EscrowStatus::Resolved;
+        Self::update_dispute_count(&env, old_status, escrow.status);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::MultiAssetEscrow(escrow_id), &escrow);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::MultiAssetEscrow(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_multi_asset_dispute_resolved(&env, escrow_id, arbiter, buyer_percent, rationale_hash);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
     /// Fetch a multi-asset escrow by ID.
     pub fn get_multi_asset_escrow(env: Env, escrow_id: u32) -> MultiAssetEscrow {
         env.storage()
@@ -12014,6 +12924,9 @@ mod test_dispute_timeout;
 
 #[cfg(test)]
 mod test_token_whitelist;
+
+#[cfg(test)]
+mod test_payout_swap;
 
 #[cfg(test)]
 mod test_cooling_off;

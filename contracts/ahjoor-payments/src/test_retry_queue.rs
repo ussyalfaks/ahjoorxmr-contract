@@ -303,3 +303,20 @@ fn test_trigger_invoice_cycle_fails_before_due_ledger() {
     // Note: In real test we'd need to write back to storage, but client doesn't expose this
     // This test documents the expected behavior - the check exists in trigger_invoice_cycle
 }
+
+// ─── #1331: cancel_recurring_invoice ────────────────────────────────────────
+
+#[test]
+fn test_customer_can_cancel_recurring_invoice_and_stop_new_cycles() {
+    let env = Env::default();
+    let (client, _admin, _merchant, customer, _token, _ta, invoice_id) =
+        setup_recurring_invoice(&env);
+
+    client.cancel_recurring_invoice(&customer, &invoice_id);
+
+    assert!(!client.get_recurring_invoice(&invoice_id).active);
+    assert!(client.try_trigger_invoice_cycle(&invoice_id).is_err());
+    assert!(client
+        .try_cancel_recurring_invoice(&customer, &invoice_id)
+        .is_err());
+}

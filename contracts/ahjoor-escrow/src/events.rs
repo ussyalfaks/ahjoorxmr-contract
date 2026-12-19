@@ -387,6 +387,32 @@ pub fn emit_escrow_receipt_burned(e: &Env, receipt_id: u32, escrow_id: u32) {
     EscrowReceiptBurned { receipt_id, escrow_id }.publish(e);
 }
 
+/// Event: Upfront advance released to the seller on acceptance
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdvanceReleased {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub advance_amount: i128,
+    pub remaining_amount: i128,
+}
+
+pub fn emit_advance_released(
+    e: &Env,
+    escrow_id: u32,
+    seller: Address,
+    advance_amount: i128,
+    remaining_amount: i128,
+) {
+    AdvanceReleased {
+        escrow_id,
+        seller,
+        advance_amount,
+        remaining_amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_partial_released(
     e: &Env,
     escrow_id: u32,
@@ -1334,6 +1360,21 @@ pub fn emit_milestone_rejected(e: &Env, escrow_id: u32, milestone_index: u32) {
     );
 }
 
+/// #1252: emitted when a late milestone's payout is reduced by `penalty_bps`
+/// and `penalty_amount` is refunded to the buyer.
+pub fn emit_milestone_late_penalty_applied(
+    e: &Env,
+    escrow_id: u32,
+    milestone_index: u32,
+    penalty_bps: u32,
+    penalty_amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "MilestoneLatePenaltyApplied"),),
+        (escrow_id, milestone_index, penalty_bps, penalty_amount),
+    );
+}
+
 /// Event: Seller acknowledged top-up
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -2074,6 +2115,44 @@ pub fn emit_deadline_extended_by_buyer(
     .publish(e);
 }
 
+// ── Mutual Force-Majeure Hold ────────────────────────────────────────────────
+
+/// Event: Buyer and seller jointly placed the escrow on a force-majeure hold.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ForceMajeureHoldStarted {
+    pub escrow_id: u32,
+    pub started_at: u64,
+    pub max_end: u64,
+}
+
+pub fn emit_force_majeure_hold_started(e: &Env, escrow_id: u32, started_at: u64, max_end: u64) {
+    ForceMajeureHoldStarted {
+        escrow_id,
+        started_at,
+        max_end,
+    }
+    .publish(e);
+}
+
+/// Event: A force-majeure hold ended; deadlines were extended by `held_seconds`.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ForceMajeureHoldEnded {
+    pub escrow_id: u32,
+    pub ended_at: u64,
+    pub held_seconds: u64,
+}
+
+pub fn emit_force_majeure_hold_ended(e: &Env, escrow_id: u32, ended_at: u64, held_seconds: u64) {
+    ForceMajeureHoldEnded {
+        escrow_id,
+        ended_at,
+        held_seconds,
+    }
+    .publish(e);
+}
+
 // ── Multi-Asset Escrow ───────────────────────────────────────────────────────
 
 /// Event: Multi-asset escrow created, locking several distinct tokens at once.
@@ -2135,4 +2214,133 @@ pub fn emit_multi_asset_escrow_refunded(e: &Env, escrow_id: u32, asset_count: u3
         asset_count,
     }
     .publish(e);
+}
+
+/// Event: A basis-point share of every asset in a multi-asset escrow released to its seller(s).
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowPartiallyReleased {
+    pub escrow_id: u32,
+    pub release_bps: u32,
+}
+
+pub fn emit_multi_asset_escrow_partially_released(e: &Env, escrow_id: u32, release_bps: u32) {
+    MultiAssetEscrowPartiallyReleased {
+        escrow_id,
+        release_bps,
+    }
+    .publish(e);
+}
+
+/// Event: A multi-asset escrow was disputed by the buyer or a seller.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowDisputed {
+    pub escrow_id: u32,
+    pub disputer: Address,
+    pub reason: String,
+}
+
+pub fn emit_multi_asset_escrow_disputed(e: &Env, escrow_id: u32, disputer: Address, reason: String) {
+    MultiAssetEscrowDisputed {
+        escrow_id,
+        disputer,
+        reason,
+    }
+    .publish(e);
+}
+
+/// Event: The arbiter resolved a disputed multi-asset escrow with a buyer percentage.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetDisputeResolved {
+    pub escrow_id: u32,
+    pub arbiter: Address,
+    pub buyer_percent: u32,
+    pub rationale_hash: BytesN<32>,
+}
+
+pub fn emit_multi_asset_dispute_resolved(
+    e: &Env,
+    escrow_id: u32,
+    arbiter: Address,
+    buyer_percent: u32,
+    rationale_hash: BytesN<32>,
+) {
+    MultiAssetDisputeResolved {
+        escrow_id,
+        arbiter,
+        buyer_percent,
+        rationale_hash,
+    }
+    .publish(e);
+}
+
+// --- #1248: Seller preferred payout token via swap router ---
+
+/// Event: Seller set (or cleared) the token their release payout is swapped into.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PreferredPayoutTokenSet {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub token: Address,
+}
+
+/// Event: A release payout was swapped into the seller's preferred token.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutSwapped {
+    pub escrow_id: u32,
+    pub recipient: Address,
+    pub input_token: Address,
+    pub output_token: Address,
+    pub input_amount: i128,
+    pub output_amount: i128,
+}
+
+/// Event: A release payout swap failed and the payout fell back to the escrow token.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutSwapFallback {
+    pub escrow_id: u32,
+    pub recipient: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub reason: Symbol,
+}
+
+pub fn emit_preferred_payout_token_set(e: &Env, escrow_id: u32, seller: Address, token: Address) {
+    PreferredPayoutTokenSet { escrow_id, seller, token }.publish(e);
+}
+
+pub fn emit_payout_swapped(
+    e: &Env,
+    escrow_id: u32,
+    recipient: Address,
+    input_token: Address,
+    output_token: Address,
+    input_amount: i128,
+    output_amount: i128,
+) {
+    PayoutSwapped {
+        escrow_id,
+        recipient,
+        input_token,
+        output_token,
+        input_amount,
+        output_amount,
+    }
+    .publish(e);
+}
+
+pub fn emit_payout_swap_fallback(
+    e: &Env,
+    escrow_id: u32,
+    recipient: Address,
+    token: Address,
+    amount: i128,
+    reason: Symbol,
+) {
+    PayoutSwapFallback { escrow_id, recipient, token, amount, reason }.publish(e);
 }
