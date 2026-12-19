@@ -502,4 +502,22 @@ mod tests {
         let s = setup();
         s.client.initialize(&s.admin);
     }
+
+    #[test]
+    fn test_reallowed_source_restores_stored_signal() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+        s.client.report_signal(&s.rosca, &s.user, &0, &9_000);
+        s.client.report_signal(&s.refund, &s.user, &0, &1_000);
+
+        s.client.remove_source(&s.admin, &s.refund);
+        s.client.allow_source(&s.admin, &s.refund, &3);
+
+        // The earlier signal counts again, at the new weight, without a new report.
+        let rep = s.client.get_reputation(&s.user);
+        assert_eq!(rep.sources.len(), 2);
+        // (9_000 * 1 + 1_000 * 3) / 4 = 3_000
+        assert_eq!(rep.combined_score, Some(3_000));
+    }
 }
