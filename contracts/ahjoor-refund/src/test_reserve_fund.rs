@@ -300,3 +300,22 @@ fn test_get_reserve_waiver_expiry_active_expired_and_none() {
     assert_eq!(client.get_reserve_waiver_expiry(&expired), None);
     assert_eq!(client.get_reserve_waiver_expiry(&never), None);
 }
+
+// ─── #1334: waive_reserve_requirement ──────────────────────────────────────
+
+#[test]
+fn test_reserve_waiver_is_reported_until_its_expiry_ledger() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _) = setup(&env);
+    let merchant = Address::generate(&env);
+    let expiry = env.ledger().sequence() + 100;
+    assert_eq!(client.get_reserve_waiver_expiry(&merchant), None);
+
+    client.waive_reserve_requirement(&admin, &merchant, &expiry);
+    assert_eq!(client.get_reserve_waiver_expiry(&merchant), Some(expiry));
+
+    // The waiver is no longer active once the expiry ledger is reached.
+    env.ledger().with_mut(|l| l.sequence_number = expiry);
+    assert_eq!(client.get_reserve_waiver_expiry(&merchant), None);
+}
