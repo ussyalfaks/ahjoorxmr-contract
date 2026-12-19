@@ -602,3 +602,24 @@ fn test_inspector_double_submission_rejected() {
     let escrow = client.get_escrow(&escrow_id);
     assert_eq!(escrow.status, EscrowStatus::InspectionPassed);
 }
+
+// ─── #1335: submit_inspection_report ───────────────────────────────────────
+
+#[test]
+fn test_rejected_inspection_report_is_stored() {
+    let (env, _admin, buyer, seller, arbiter, token, client) = setup_test_env();
+    let inspector = Address::generate(&env);
+
+    let req = make_request(&env, &seller, &arbiter, &token, 1000);
+    let escrow_id = client.create_escrow_with_inspector(&buyer, &req, &Some(inspector.clone()));
+    client.seller_mark_complete(&seller, &escrow_id);
+
+    let report_hash = BytesN::<32>::from_array(&env, &[9u8; 32]);
+    client.submit_inspection_report(&inspector, &escrow_id, &false, &report_hash);
+
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::InspectionFailed);
+    let report = client.get_inspector_report(&escrow_id).unwrap();
+    assert_eq!(report.inspector, inspector);
+    assert!(!report.approved);
+    assert_eq!(report.report_hash, report_hash);
+}

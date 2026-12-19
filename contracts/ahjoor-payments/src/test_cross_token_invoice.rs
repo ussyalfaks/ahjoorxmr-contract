@@ -156,3 +156,45 @@ fn test_settle_partially_paid_cross_token_invoice_panics() {
         );
     });
 }
+
+// ─── #1333: configured conversion rates ────────────────────────────────────
+
+#[test]
+fn test_payment_uses_configured_conversion_rates() {
+    let s = setup();
+    let invoice_id = create_invoice(&s, 1_000, None);
+
+    // 1 payment token = 3 base tokens, and 1 base = 2 settlement.
+    s.env.as_contract(&s.contract_id, || {
+        MultiTokenInvoiceImpl::set_conversion_rate(
+            &s.env,
+            s.merchant.clone(),
+            s.pay_token.clone(),
+            3_000_000,
+        );
+    });
+    s.env.as_contract(&s.contract_id, || {
+        MultiTokenInvoiceImpl::set_settlement_conversion_rate(
+            &s.env,
+            s.merchant.clone(),
+            invoice_id,
+            2_000_000,
+        );
+    });
+
+    let payment = s.env.as_contract(&s.contract_id, || {
+        MultiTokenInvoiceImpl::accept_payment(
+            &s.env,
+            invoice_id,
+            s.payer.clone(),
+            s.pay_token.clone(),
+            200,
+        )
+    });
+
+    assert_eq!(payment.amount_in_base, 600);
+    assert_eq!(payment.amount_in_settlement, 1_200);
+    s.env.as_contract(&s.contract_id, || {
+        assert_eq!(MultiTokenInvoiceImpl::get_invoice_balance(&s.env, invoice_id), 400);
+    });
+}
