@@ -396,6 +396,15 @@ pub enum ExtError4 {
     /// The member has no contribution recorded for this round, so no memo can
     /// be attached.
     NoContributionForMemo = 187,
+    // ── KYC Attestation ──────────────────────────────────────────────────────
+    /// The group requires a KYC attestation and the member is not attested by
+    /// the configured issuer.
+    KycAttestationRequired = 188,
+    // ── Admin Commission ─────────────────────────────────────────────────────
+    /// The admin commission must be a non-negative basis-point value.
+    InvalidAdminCommission = 192,
+    /// The admin commission exceeds the protocol maximum.
+    AdminCommissionExceedsMaximum = 193,
 }
 
 /// Extension error codes 300+ — proposal spam controls and admin rotation.

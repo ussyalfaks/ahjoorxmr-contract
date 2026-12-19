@@ -12,6 +12,7 @@ const CONTRIBUTION: i128 = 100;
 const PAYMENT: i128 = 1_000;
 const ROSCA_WEIGHT: u32 = 2;
 const REFUND_WEIGHT: u32 = 1;
+const PAYMENTS_WEIGHT: u32 = 1;
 
 /// Deploys the reputation registry next to a ROSCA group and the
 /// payments + refund pair, with `user` being both a ROSCA member and a
@@ -92,6 +93,7 @@ impl<'a> TestEnvironment<'a> {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         };
         rosca.init(&admin, &members, &CONTRIBUTION, &token, &3_600, &config, &None);
         rosca.set_reputation_registry(&admin, &Some(registry_id.clone()));
@@ -237,4 +239,72 @@ fn test_removed_source_drops_out_of_combined_score() {
     assert_eq!(rep.sources.len(), 1);
     assert_eq!(rep.sources.get(0).unwrap().source, t.rosca.address);
     assert_eq!(rep.combined_score, Some(5_100));
+}
+
+/// Payments reports the losing party of each resolved dispute. A customer who
+/// loses reports their dispute history; a merchant who loses reports a
+/// chargeback. Repeated losses are reported cumulatively.
+#[test]
+fn test_resolved_disputes_report_losing_party() {
+    let t = TestEnvironment::setup();
+    t.payments
+        .set_reputation_registry(&t.admin, &Some(t.registry.address.clone()));
+    t.registry
+        .allow_source(&t.admin, &t.payments.address, &PAYMENTS_WEIGHT);
+
+    // Customer loses: the merchant wins the dispute.
+    let pid = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid, &true);
+    assert!(!t.payments.is_disputed(&pid));
+
+    let rep = t.registry.get_reputation(&t.user);
+    assert_eq!(rep.sources.len(), 1);
+    let customer_score = rep.sources.get(0).unwrap();
+    assert_eq!(customer_score.source, t.payments.address);
+    assert_eq!(customer_score.raw_score, 1);
+    assert_eq!(customer_score.score, 9_000);
+    assert_eq!(customer_score.weight, PAYMENTS_WEIGHT);
+
+    // A second loss for the same customer is reported cumulatively.
+    let pid2 = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid2, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid2, &true);
+
+    let rep = t.registry.get_reputation(&t.user);
+    assert_eq!(rep.sources.get(0).unwrap().raw_score, 2);
+    assert_eq!(rep.sources.get(0).unwrap().score, 8_000);
+
+    // Merchant loses: the customer wins, which is a chargeback against the
+    // merchant.
+    let pid3 = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid3, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid3, &false);
+
+    let merchant_rep = t.registry.get_reputation(&t.merchant);
+    assert_eq!(merchant_rep.sources.len(), 1);
+    let chargeback = merchant_rep.sources.get(0).unwrap();
+    assert_eq!(chargeback.source, t.payments.address);
+    assert_eq!(chargeback.raw_score, 1);
+    assert_eq!(chargeback.score, 9_000);
+}
+
+/// Resolution succeeds even when the payments contract is not allowlisted in
+/// the registry: the rejected report is ignored and nothing is recorded.
+#[test]
+fn test_registry_rejection_does_not_block_dispute_resolution() {
+    let t = TestEnvironment::setup();
+    t.payments
+        .set_reputation_registry(&t.admin, &Some(t.registry.address.clone()));
+
+    let pid = t.payments.create_payment(&t.user, &t.merchant, &PAYMENT, &t.token, &None, &None, &None);
+    t.payments
+        .dispute_payment(&t.user, &pid, &String::from_str(&t.env, "not as described"));
+    t.payments.resolve_dispute(&pid, &false);
+
+    assert!(!t.payments.is_disputed(&pid));
+    assert_eq!(t.registry.get_signals(&t.merchant).len(), 0);
 }
