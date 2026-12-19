@@ -1274,6 +1274,11 @@ impl AhjoorRefundContract {
 
         let is_whitelisted = Self::is_merchant_auto_approved(&env, &merchant);
 
+        // #1275: When a registry minimum is configured, the customer's combined
+        // reputation must meet it for the rule-based paths below. The explicit
+        // merchant whitelist is not affected.
+        let meets_reputation = reputation::meets_min_combined_score(&env, &customer);
+
         // #1172: A per-reason-code rule, when the merchant has configured one,
         // takes precedence over the global threshold. The fraud score cap
         // still applies to rule-based approvals.
@@ -1287,6 +1292,7 @@ impl AhjoorRefundContract {
                 max_amount > 0
                     && effective_amount <= max_amount
                     && Self::is_below_auto_approve_fraud_cap(&env, &customer)
+                    && meets_reputation
             }
             None => false,
         };
@@ -1302,6 +1308,7 @@ impl AhjoorRefundContract {
             threshold > 0
                 && effective_amount <= threshold
                 && Self::is_below_auto_approve_fraud_cap(&env, &customer)
+                && meets_reputation
         } else {
             false
         };
@@ -1315,6 +1322,7 @@ impl AhjoorRefundContract {
             match Self::fast_lane_max_amount(&env, &merchant) {
                 Some(max_amount) => {
                     effective_amount <= max_amount
+                        && meets_reputation
                         && Self::is_fast_lane_customer(env.clone(), customer.clone())
                 }
                 None => false,
@@ -7510,6 +7518,28 @@ impl AhjoorRefundContract {
 
     pub fn get_reputation_registry(env: Env) -> Option<Address> {
         reputation::registry(&env)
+    }
+
+    /// #1275: Admin sets (or clears with `None`) the minimum combined score
+    /// from the reputation registry that a customer needs for rule-based
+    /// auto-approval (threshold, reason-code rules, fast lane). Only applied
+    /// when a registry is set. A customer with no score, or a registry call
+    /// that fails, is judged by the existing rules.
+    pub fn set_min_reputation_score(env: Env, admin: Address, min_score: Option<u32>) {
+        Self::require_admin(&env, &admin);
+        if let Some(score) = min_score {
+            if score > reputation::MAX_MIN_COMBINED_SCORE {
+                panic!("Minimum reputation score exceeds maximum");
+            }
+        }
+        reputation::set_min_combined_score(&env, &min_score);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_min_reputation_score(env: Env) -> Option<u32> {
+        reputation::min_combined_score(&env)
     }
 
     /// Public read: returns the customer's abuse record with lazy decay applied.
