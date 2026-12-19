@@ -5,6 +5,7 @@ reference docs for the repository, grouped by contract.
 
 ## `ahjoor-payments`
 
+- [**Subscriptions, Trials and Plan Changes in ahjoor-payments**](payments-subscriptions.md) — Subscription creation and charging, optional trials, plan switching with one-time proration credits, and the v1 vs v2 pause and resume flows.
 - [**Payout Address Rotation**](payments-payout-address-rotation.md) — How merchants can securely change their payout address with a delay period for stolen-key protection.
 - [**Failed Auto-Debit Retry Queue in ahjoor-payments**](payments-retry-queue.md) — Configurable exponential back-off retry queue for failed recurring debits, early customer retry trigger, max attempt handling, and recurring invoice cycle integration.
 - [**Merchant Collateral in ahjoor-payments**](payments-collateral.md) — Overview of required collateral deposits, minimum balances, withdrawals, and dispute slashing.
@@ -56,6 +57,7 @@ reference docs for the repository, grouped by contract.
 - [**Inspector Role**](inspector-role.md) — How a neutral inspector is assigned at escrow creation, the `submit_inspection_result` flow, dual-approval inspector replacement, and how the reputation score and threshold gate future assignments.
 - [**Escrow Revision Requests**](escrow-revision-requests.md) — Buyer revision requests, seller acknowledgement, rejection, escalation to dispute after the response deadline, the per-escrow revision cap and the response deadline setting.
 - [**Escrow Amendments and Deadline Extensions**](escrow-amendments.md) — When to use a signed amendment, a mutual deadline extension proposal, or a buyer-only extension, and how `set_max_deadline_extension` caps the buyer path.
+- [**Linked Parent-Child Escrows (Multi-Phase Projects)**](escrow-linked-projects.md) — How phase escrows are linked to a parent at creation, how to page through children with `get_child_escrows`, and how `get_project_status` rolls up child statuses, with a three-phase example.
 
 ---
 

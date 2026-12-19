@@ -387,6 +387,32 @@ pub fn emit_escrow_receipt_burned(e: &Env, receipt_id: u32, escrow_id: u32) {
     EscrowReceiptBurned { receipt_id, escrow_id }.publish(e);
 }
 
+/// Event: Upfront advance released to the seller on acceptance
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdvanceReleased {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub advance_amount: i128,
+    pub remaining_amount: i128,
+}
+
+pub fn emit_advance_released(
+    e: &Env,
+    escrow_id: u32,
+    seller: Address,
+    advance_amount: i128,
+    remaining_amount: i128,
+) {
+    AdvanceReleased {
+        escrow_id,
+        seller,
+        advance_amount,
+        remaining_amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_partial_released(
     e: &Env,
     escrow_id: u32,
@@ -1966,6 +1992,42 @@ pub fn emit_revision_escalated_to_dispute(e: &Env, escrow_id: u32, request_id: u
     e.events().publish(
         (Symbol::new(e, "RevisionEscalated"),),
         (escrow_id, request_id),
+    );
+}
+
+// --- Evidence Request Events (#1259) ---
+
+pub fn emit_evidence_requested(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    arbiter: Address,
+    party: Address,
+    response_deadline: u64,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequested"),),
+        (escrow_id, request_id, arbiter, party, response_deadline),
+    );
+}
+
+pub fn emit_evidence_request_responded(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    party: Address,
+    evidence_hash: BytesN<32>,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestResponded"),),
+        (escrow_id, request_id, party, evidence_hash),
+    );
+}
+
+pub fn emit_evidence_request_expired(e: &Env, escrow_id: u32, request_id: u32, party: Address) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestExpired"),),
+        (escrow_id, request_id, party),
     );
 }
 

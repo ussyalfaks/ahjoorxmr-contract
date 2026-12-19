@@ -198,6 +198,15 @@ pub struct PaymentCancelledByCustomer {
     pub payment_id: u32,
 }
 
+/// Event: Merchant cancelled a pending payment in a bulk cancellation (#1273)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PaymentCancelledByMerchant {
+    pub payment_id: u32,
+    pub customer: Address,
+    pub refund_amount: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug)]
 pub struct CustomerBlocked {
@@ -615,6 +624,20 @@ pub fn emit_payment_cancelled_by_customer(e: &Env, payment_id: u32) {
     PaymentCancelledByCustomer { payment_id }.publish(e);
 }
 
+pub fn emit_payment_cancelled_by_merchant(
+    e: &Env,
+    payment_id: u32,
+    customer: Address,
+    refund_amount: i128,
+) {
+    PaymentCancelledByMerchant {
+        payment_id,
+        customer,
+        refund_amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_payment_partial_refund(
     e: &Env,
     payment_id: u32,
@@ -645,6 +668,29 @@ pub fn emit_subscription_charged(
         merchant,
         amount,
         charged_at,
+    }
+    .publish(e);
+}
+
+/// Event: Merchant reported usage on a metered subscription (#1158)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MeteredUsageReported {
+    pub subscription_id: u32,
+    pub units_added: u64,
+    pub total_units: u64,
+}
+
+pub fn emit_metered_usage_reported(
+    e: &Env,
+    subscription_id: u32,
+    units_added: u64,
+    total_units: u64,
+) {
+    MeteredUsageReported {
+        subscription_id,
+        units_added,
+        total_units,
     }
     .publish(e);
 }
@@ -1250,6 +1296,17 @@ pub struct MerchantBanned {
     pub reason_hash: BytesN<32>,
 }
 
+/// Event: Merchant's dispute ratio exceeded the admin threshold (#1270)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MerchantDisputeRatioFlagged {
+    pub merchant: Address,
+    pub disputes: u32,
+    pub completed: u32,
+    pub ratio_bps: u32,
+    pub auto_suspended: bool,
+}
+
 /// Event: Banned merchant submitted an appeal
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -1291,6 +1348,18 @@ pub fn emit_merchant_banned(e: &Env, merchant: Address, reason_hash: BytesN<32>)
         reason_hash,
     }
     .publish(e);
+}
+
+pub fn emit_merchant_dispute_ratio_flagged(
+    e: &Env,
+    merchant: Address,
+    disputes: u32,
+    completed: u32,
+    ratio_bps: u32,
+    auto_suspended: bool,
+) {
+    MerchantDisputeRatioFlagged { merchant, disputes, completed, ratio_bps, auto_suspended }
+        .publish(e);
 }
 
 pub fn emit_appeal_submitted(e: &Env, merchant: Address, evidence_hash: BytesN<32>) {
@@ -1770,6 +1839,109 @@ pub fn emit_voucher_exhausted(e: &Env, merchant: Address, code_hash: soroban_sdk
     e.events().publish(
         (soroban_sdk::Symbol::new(e, "VoucherExhausted"),),
         (merchant, code_hash),
+    );
+}
+
+pub fn emit_gift_card_purchased(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    purchaser: Address,
+    amount: i128,
+    expiry: u64,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardPurchased"),),
+        (code_hash, merchant, purchaser, amount, expiry),
+    );
+}
+
+pub fn emit_gift_card_transferred(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    from: Address,
+    to: Address,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardTransferred"),),
+        (code_hash, from, to),
+    );
+}
+
+pub fn emit_gift_card_redeemed(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    holder: Address,
+    merchant: Address,
+    amount: i128,
+    remaining: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardRedeemed"),),
+        (code_hash, holder, merchant, amount, remaining),
+    );
+}
+
+pub fn emit_gift_card_reclaimed(
+    e: &Env,
+    code_hash: soroban_sdk::BytesN<32>,
+    purchaser: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "GiftCardReclaimed"),),
+        (code_hash, purchaser, amount),
+    );
+}
+
+pub fn emit_campaign_created(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    token: Address,
+    goal: i128,
+    deadline: u64,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignCreated"),),
+        (campaign_id, merchant, token, goal, deadline),
+    );
+}
+
+pub fn emit_campaign_pledged(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    backer: Address,
+    amount: i128,
+    raised: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignPledged"),),
+        (campaign_id, backer, amount, raised),
+    );
+}
+
+pub fn emit_campaign_settled(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    merchant: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignSettled"),),
+        (campaign_id, merchant, amount),
+    );
+}
+
+pub fn emit_campaign_pledge_reclaimed(
+    e: &Env,
+    campaign_id: soroban_sdk::BytesN<32>,
+    backer: Address,
+    amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "CampaignPledgeReclaimed"),),
+        (campaign_id, backer, amount),
     );
 }
 
