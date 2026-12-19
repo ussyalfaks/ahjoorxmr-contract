@@ -387,6 +387,32 @@ pub fn emit_escrow_receipt_burned(e: &Env, receipt_id: u32, escrow_id: u32) {
     EscrowReceiptBurned { receipt_id, escrow_id }.publish(e);
 }
 
+/// Event: Upfront advance released to the seller on acceptance
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdvanceReleased {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub advance_amount: i128,
+    pub remaining_amount: i128,
+}
+
+pub fn emit_advance_released(
+    e: &Env,
+    escrow_id: u32,
+    seller: Address,
+    advance_amount: i128,
+    remaining_amount: i128,
+) {
+    AdvanceReleased {
+        escrow_id,
+        seller,
+        advance_amount,
+        remaining_amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_partial_released(
     e: &Env,
     escrow_id: u32,

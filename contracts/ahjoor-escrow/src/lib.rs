@@ -1209,6 +1209,8 @@ pub struct MilestoneState {
 
 const MAX_PROTOCOL_FEE_BPS: u32 = 200; // 2%
 const MAX_ARBITER_FEE_BPS: u32 = 1_000; // 10%
+/// Default admin cap on the buyer-chosen upfront advance (50% of escrowed amount).
+const DEFAULT_MAX_ADVANCE_BPS: u32 = 5_000;
 const DEFAULT_AMENDMENT_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60; // 7 days
 /// #420: Default veto cooldown — 7 days in seconds.
 const DEFAULT_VETO_COOLDOWN_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -4722,6 +4724,119 @@ impl AhjoorEscrowContract {
             .instance()
             .get(&DataKey3::KeeperRewardBps)
             .unwrap_or(DEFAULT_KEEPER_REWARD_BPS)
+    }
+
+    /// Admin sets the maximum upfront advance a buyer may request (bps of escrow amount).
+    /// Must be below 10 000 so the escrow always retains a balance after the advance.
+    pub fn set_max_advance_bps(env: Env, admin: Address, bps: u32) {
+        Self::require_admin(&env, &admin);
+        if bps >= 10_000 {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+        }
+        env.storage().instance().set(&DataKey3::MaxAdvanceBps, &bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_max_advance_bps(env: Env) -> u32 {
+        Self::max_advance_bps(&env)
+    }
+
+    fn max_advance_bps(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::MaxAdvanceBps)
+            .unwrap_or(DEFAULT_MAX_ADVANCE_BPS)
+    }
+
+    /// Create an escrow whose seller may claim an upfront advance on acceptance.
+    /// `advance_bps` is the advance as bps of the escrowed amount; 0 means no advance.
+    pub fn create_escrow_with_advance(
+        env: Env,
+        buyer: Address,
+        request: EscrowCreateRequest,
+        advance_bps: u32,
+    ) -> u32 {
+        Self::require_not_paused(&env);
+        buyer.require_auth();
+
+        if advance_bps > Self::max_advance_bps(&env) {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+        }
+
+        let escrow_id = Self::create_escrow_core(&env, &buyer, request);
+        if advance_bps > 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey3::EscrowAdvanceBps(escrow_id), &advance_bps);
+            env.storage().persistent().extend_ttl(
+                &DataKey3::EscrowAdvanceBps(escrow_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+        escrow_id
+    }
+
+    /// Seller accepts the escrow. If the buyer configured an advance, it is released
+    /// to the seller now and deducted from `escrow.amount`, so subsequent refunds and
+    /// dispute splits only apply to the remaining balance.
+    pub fn accept_escrow(env: Env, seller: Address, escrow_id: u32) {
+        Self::require_not_paused(&env);
+        seller.require_auth();
+
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .expect("Escrow not found");
+
+        if escrow.seller != seller {
+            panic_with_error!(&env, EscrowErrorExt5::OnlySellerCanAcceptEscrow);
+        }
+        if !Self::is_open_escrow_status(escrow.status) {
+            panic_with_error!(&env, EscrowError::EscrowIsNotActive);
+        }
+        Self::require_unlocked(&env, &escrow);
+
+        let advance_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::EscrowAdvanceBps(escrow_id))
+            .unwrap_or(0);
+        if advance_bps == 0 {
+            panic_with_error!(&env, EscrowErrorExt5::NoAdvanceConfigured);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey3::AdvanceReleased(escrow_id))
+        {
+            panic_with_error!(&env, EscrowErrorExt5::AdvanceAlreadyReleased);
+        }
+
+        let advance = (escrow.amount as u128 * advance_bps as u128 / 10_000) as i128;
+        if advance > 0 {
+            Self::transfer_to_sellers(&env, &escrow, advance, escrow_id);
+        }
+        escrow.amount -= advance;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey3::AdvanceReleased(escrow_id), &advance);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::AdvanceReleased(escrow_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Self::save_escrow(&env, escrow_id, &escrow);
+
+        events::emit_advance_released(&env, escrow_id, seller, advance, escrow.amount);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     /// Configure oracle address and max accepted price age (seconds). Admin only.

@@ -1296,6 +1296,17 @@ pub struct MerchantBanned {
     pub reason_hash: BytesN<32>,
 }
 
+/// Event: Merchant's dispute ratio exceeded the admin threshold (#1270)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MerchantDisputeRatioFlagged {
+    pub merchant: Address,
+    pub disputes: u32,
+    pub completed: u32,
+    pub ratio_bps: u32,
+    pub auto_suspended: bool,
+}
+
 /// Event: Banned merchant submitted an appeal
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -1337,6 +1348,18 @@ pub fn emit_merchant_banned(e: &Env, merchant: Address, reason_hash: BytesN<32>)
         reason_hash,
     }
     .publish(e);
+}
+
+pub fn emit_merchant_dispute_ratio_flagged(
+    e: &Env,
+    merchant: Address,
+    disputes: u32,
+    completed: u32,
+    ratio_bps: u32,
+    auto_suspended: bool,
+) {
+    MerchantDisputeRatioFlagged { merchant, disputes, completed, ratio_bps, auto_suspended }
+        .publish(e);
 }
 
 pub fn emit_appeal_submitted(e: &Env, merchant: Address, evidence_hash: BytesN<32>) {
