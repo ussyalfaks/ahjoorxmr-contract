@@ -22,6 +22,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ahjoor-address-book"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
 name = "ahjoor-common"
 version = "0.1.0"
 dependencies = [
@@ -84,6 +91,7 @@ dependencies = [
 name = "ahjoor-token-whitelist"
 version = "0.1.0"
 dependencies = [
+ "ahjoor-common",
  "soroban-sdk",
 ]
 

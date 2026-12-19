@@ -108,3 +108,21 @@ fn test_emergency_loan_rejects_non_member() {
 
     client.request_emergency_loan(&outsider, &100, &1000);
 }
+
+// ─── #1328: repay_emergency_loan ──────────────────────────────────────────
+
+#[test]
+fn test_full_repayment_clears_active_loan() {
+    let (_env, client, _admin, _token_addr, members) = setup_with_reserve(1_000);
+    let borrower = members.get(0).unwrap();
+
+    let loan_id = client.request_emergency_loan(&borrower, &100, &1000);
+    assert_eq!(client.get_emergency_loan_counter(), 1);
+    assert_eq!(client.get_member_active_loan(&borrower), loan_id);
+
+    client.repay_emergency_loan(&borrower, &loan_id, &100);
+
+    assert_eq!(client.get_member_active_loan(&borrower), 0);
+    assert_eq!(client.get_emergency_loan(&loan_id).repaid_amount, 100);
+    assert_eq!(client.get_emergency_reserve_balance(), 1_000);
+}

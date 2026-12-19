@@ -202,6 +202,9 @@ pub enum ProposalStatus {
     Approved = 1,
     Rejected = 2,
     Executed = 3,
+    /// #1290: Withdrawn by its creator or the admin before voting ended.
+    /// Terminal: it can no longer be voted on or executed.
+    Cancelled = 4,
 }
 
 #[contracttype]
@@ -219,6 +222,9 @@ pub struct Proposal {
     pub status: ProposalStatus,
     pub execution_data: Option<i128>,
     pub required_quorum: u32, // bps (e.g. 5100 = 51%)
+    /// #1294: Optional hash of the off-chain discussion (forum thread, doc,
+    /// IPFS CID digest...) so votes are verifiably linked to it.
+    pub discussion_hash: Option<BytesN<32>>,
 }
 
 /// Storage key classification:

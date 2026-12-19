@@ -87,6 +87,22 @@ fn readd_after_sunset_clears_replacement() {
 }
 
 #[test]
+fn chained_replacements_can_be_followed() {
+    let env = Env::default();
+    let (client, admin, bridged, native) = setup(&env);
+    let newest = Address::generate(&env);
+    client.add_token(&admin, &newest);
+    let now = env.ledger().sequence();
+    client.deprecate_token(&admin, &bridged, &(now + 100), &Some(native.clone()));
+    client.deprecate_token(&admin, &native, &(now + 100), &Some(newest.clone()));
+
+    // Each lookup returns one hop; integrators repeat it until `None`.
+    assert_eq!(client.get_replacement_token(&bridged), Some(native.clone()));
+    assert_eq!(client.get_replacement_token(&native), Some(newest.clone()));
+    assert_eq!(client.get_replacement_token(&newest), None);
+}
+
+#[test]
 fn cross_contract_client_reads_replacement() {
     let env = Env::default();
     let (client, admin, bridged, native) = setup(&env);

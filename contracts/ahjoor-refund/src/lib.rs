@@ -19,6 +19,10 @@ const PERSISTENT_BUMP_AMOUNT: u32 = 120_000;
 const MAX_FAST_LANE_MIN_PAYMENTS: u32 = 100;
 const MAX_FAST_LANE_PAYMENT_SCAN: u32 = 200;
 
+/// #1276: Maximum width of a `get_merchant_refund_rate` window, in ledgers
+/// (`to_ledger - from_ledger`). 518_400 ≈ 30 days at ~5s/ledger.
+const MAX_REFUND_RATE_WINDOW_LEDGERS: u32 = 518_400;
+
 /// #582: Minimum allowed `dispute_window`, in seconds (1 hour), below which
 /// `auto_approve_refund` would become callable immediately or near-immediately
 /// after a refund request, defeating the intended merchant review window.
@@ -1274,6 +1278,11 @@ impl AhjoorRefundContract {
 
         let is_whitelisted = Self::is_merchant_auto_approved(&env, &merchant);
 
+        // #1275: When a registry minimum is configured, the customer's combined
+        // reputation must meet it for the rule-based paths below. The explicit
+        // merchant whitelist is not affected.
+        let meets_reputation = reputation::meets_min_combined_score(&env, &customer);
+
         // #1172: A per-reason-code rule, when the merchant has configured one,
         // takes precedence over the global threshold. The fraud score cap
         // still applies to rule-based approvals.
@@ -1287,6 +1296,7 @@ impl AhjoorRefundContract {
                 max_amount > 0
                     && effective_amount <= max_amount
                     && Self::is_below_auto_approve_fraud_cap(&env, &customer)
+                    && meets_reputation
             }
             None => false,
         };
@@ -1302,6 +1312,7 @@ impl AhjoorRefundContract {
             threshold > 0
                 && effective_amount <= threshold
                 && Self::is_below_auto_approve_fraud_cap(&env, &customer)
+                && meets_reputation
         } else {
             false
         };
@@ -1315,6 +1326,7 @@ impl AhjoorRefundContract {
             match Self::fast_lane_max_amount(&env, &merchant) {
                 Some(max_amount) => {
                     effective_amount <= max_amount
+                        && meets_reputation
                         && Self::is_fast_lane_customer(env.clone(), customer.clone())
                 }
                 None => false,
@@ -4558,6 +4570,50 @@ impl AhjoorRefundContract {
         )
     }
 
+    /// #1276: A merchant's refund activity over the inclusive ledger window
+    /// `[from_ledger, to_ledger]`. Returns `(refund_count, payment_count, rate_bps)`:
+    /// refunds requested in the window, payments created in the window, and
+    /// `refund_count * 10_000 / payment_count` (0 when there are no payments).
+    /// The rate is not capped at 10_000: refunds may target earlier payments.
+    /// The window may span at most `MAX_REFUND_RATE_WINDOW_LEDGERS` ledgers.
+    pub fn get_merchant_refund_rate(
+        env: Env,
+        merchant: Address,
+        from_ledger: u32,
+        to_ledger: u32,
+    ) -> (u32, u32, u32) {
+        if from_ledger > to_ledger {
+            panic!("InvalidLedgerRange");
+        }
+        if to_ledger - from_ledger > MAX_REFUND_RATE_WINDOW_LEDGERS {
+            panic!("LedgerRangeTooLarge");
+        }
+
+        let ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantRefunds(merchant.clone()))
+            .unwrap_or(Vec::new(&env));
+        let refund_count = Self::merchant_refund_lower_bound(&env, &ids, to_ledger as u64 + 1)
+            - Self::merchant_refund_lower_bound(&env, &ids, from_ledger as u64);
+
+        let payment_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_count = payment_contract::PaymentContractClient::new(&env, &payment_addr)
+            .get_merchant_payments_in_range(&merchant, &from_ledger, &to_ledger);
+
+        let rate_bps = if payment_count == 0 {
+            0
+        } else {
+            let bps = refund_count as u64 * 10_000 / payment_count as u64;
+            u32::try_from(bps).unwrap_or(u32::MAX)
+        };
+        (refund_count, payment_count, rate_bps)
+    }
+
     /// Update the refund fee in basis points. Admin only. Max 200 bps (2%).
     pub fn update_refund_fee(env: Env, admin: Address, new_fee_bps: u32) {
         Self::require_admin(&env, &admin);
@@ -5443,6 +5499,27 @@ impl AhjoorRefundContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+    }
+
+    /// Smallest index `i` in `ids` whose refund was requested at ledger `>= target`, or
+    /// `ids.len()`. Refund ids are appended in creation order, so `requested_ledger` is
+    /// non-decreasing along the index.
+    fn merchant_refund_lower_bound(env: &Env, ids: &Vec<u32>, target: u64) -> u32 {
+        let (mut lo, mut hi) = (0u32, ids.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let refund: Refund = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Refund(ids.get(mid).unwrap()))
+                .expect("Refund not found");
+            if (refund.requested_ledger as u64) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     fn paginate(env: &Env, key: &DataKey, limit: u32, offset: u32) -> Vec<u32> {
@@ -7512,6 +7589,28 @@ impl AhjoorRefundContract {
         reputation::registry(&env)
     }
 
+    /// #1275: Admin sets (or clears with `None`) the minimum combined score
+    /// from the reputation registry that a customer needs for rule-based
+    /// auto-approval (threshold, reason-code rules, fast lane). Only applied
+    /// when a registry is set. A customer with no score, or a registry call
+    /// that fails, is judged by the existing rules.
+    pub fn set_min_reputation_score(env: Env, admin: Address, min_score: Option<u32>) {
+        Self::require_admin(&env, &admin);
+        if let Some(score) = min_score {
+            if score > reputation::MAX_MIN_COMBINED_SCORE {
+                panic!("Minimum reputation score exceeds maximum");
+            }
+        }
+        reputation::set_min_combined_score(&env, &min_score);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_min_reputation_score(env: Env) -> Option<u32> {
+        reputation::min_combined_score(&env)
+    }
+
     /// Public read: returns the customer's abuse record with lazy decay applied.
     pub fn get_customer_abuse_score(env: Env, customer: Address) -> RefundAbuseRecord {
         Self::load_abuse_record_with_decay(&env, &customer)
@@ -8134,6 +8233,48 @@ impl AhjoorRefundContract {
             &amount,
         );
 
+        Self::credit_merchant_reserve_balance(&env, merchant, amount);
+    }
+
+    /// #1269: Credits `amount` of the reserve token to a merchant's reserve
+    /// from a settlement. Only the configured payment contract may call this.
+    /// The caller transfers the tokens to this contract right after a
+    /// successful call, in the same transaction, so a failed credit rolls
+    /// back with the settlement and nothing is left unaccounted for.
+    pub fn credit_reserve_from_settlement(
+        env: Env,
+        payment_contract: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+    ) {
+        Self::require_not_paused(&env);
+        let configured: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        if payment_contract != configured {
+            panic!("Only the payment contract may credit reserves");
+        }
+        payment_contract.require_auth();
+        if amount <= 0 {
+            panic!("Amount must be positive");
+        }
+        let reserve_token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey2::ReserveToken)
+            .unwrap_or_else(|| panic!("Reserve token not configured"));
+        if token != reserve_token {
+            panic!("Token does not match reserve token");
+        }
+        Self::credit_merchant_reserve_balance(&env, merchant, amount);
+    }
+
+    /// Adds `amount` to the canonical (#334) reserve balance of `merchant`.
+    /// Token movement is the caller's responsibility.
+    fn credit_merchant_reserve_balance(env: &Env, merchant: Address, amount: i128) {
         let mut balance: i128 = env
             .storage()
             .persistent()
@@ -8150,7 +8291,7 @@ impl AhjoorRefundContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
-        events::emit_merchant_reserve_deposited(&env, merchant, amount, balance);
+        events::emit_merchant_reserve_deposited(env, merchant, amount, balance);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -9380,6 +9521,7 @@ mod test_installments;
 
 #[cfg(test)]
 mod test_preferred_token_refund;
+mod test_merchant_refund_rate;
 /// Event: Customer appealed a rejected refund (#159)
 #[contractevent]
 #[derive(Clone, Debug)]

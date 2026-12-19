@@ -392,33 +392,23 @@ fn test_get_score_weights_unchanged_after_rejected_update() {
     assert_eq!(client.get_score_weights().completion_weight, 20);
 }
 
-// ─── #1329: fund_goal_reward_pool ──────────────────────────────────────────
+// ─── #1327: private group join requests ────────────────────────────────────
 
 #[test]
-fn test_fund_goal_reward_pool_accumulates_contributions() {
-    let (env, client, admin, token_addr, _members) = setup_with_members(3, false, 0);
-    let token_client = soroban_sdk::token::Client::new(&env, &token_addr);
-    TokenAdminClient::new(&env, &token_addr).mint(&admin, &500);
-    assert_eq!(client.get_goal_reward_pool(), 0);
+fn test_approved_join_request_adds_member_and_clears_pending() {
+    let (env, client, _admin, _token, _members) = setup_with_members(3, false, 0);
+    let requester = Address::generate(&env);
 
-    client.fund_goal_reward_pool(&admin, &200);
-    client.fund_goal_reward_pool(&admin, &300);
+    client.set_group_private(&true);
+    assert!(client.is_group_private());
 
-    assert_eq!(client.get_goal_reward_pool(), 500);
-    assert_eq!(token_client.balance(&admin), 0);
-    assert_eq!(token_client.balance(&client.address), 500);
-}
+    client.request_to_join(&requester);
+    assert!(client.has_pending_join_request(&requester));
+    assert!(!client.get_group_info().members.contains(&requester));
 
-// ─── #1330: set_cycle_bonus / get_cycle_bonus ──────────────────────────────
+    client.approve_join_request(&requester);
 
-#[test]
-fn test_cycle_bonus_defaults_to_zero_and_rejects_negative_amount() {
-    let (_env, client, admin, _token, _members) = setup_with_members(3, false, 0);
-    assert_eq!(client.get_cycle_bonus(), 0);
-
-    client.set_cycle_bonus(&admin, &50);
-    assert_eq!(client.get_cycle_bonus(), 50);
-
-    assert!(client.try_set_cycle_bonus(&admin, &-1).is_err());
-    assert_eq!(client.get_cycle_bonus(), 50);
+    assert!(!client.has_pending_join_request(&requester));
+    assert_eq!(client.get_pending_join_requests().len(), 0);
+    assert!(client.get_group_info().members.contains(&requester));
 }

@@ -239,3 +239,17 @@ fn test_pay_without_accepted_plan_panics() {
         .propose_installment_plan(&s.merchant, &id, &2, &DAY);
     s.refund_client.pay_installment(&s.merchant, &id);
 }
+
+#[test]
+fn test_early_payment_keeps_original_schedule() {
+    let s = setup();
+    let id = active_plan(&s, 1_000, 3);
+    let first_due = s.refund_client.get_installment_plan(&id).unwrap().next_due_at;
+
+    // Paid a full interval early: the next due date still follows the
+    // previous due date, not the payment time.
+    s.refund_client.pay_installment(&s.merchant, &id);
+
+    let plan = s.refund_client.get_installment_plan(&id).unwrap();
+    assert_eq!(plan.next_due_at, first_due + DAY);
+}

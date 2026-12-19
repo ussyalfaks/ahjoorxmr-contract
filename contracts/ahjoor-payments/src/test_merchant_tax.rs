@@ -336,6 +336,25 @@ fn test_settled_refund_reverses_tax_proportionally() {
 }
 
 #[test]
+fn test_settled_refund_uses_tax_collected_not_current_rate() {
+    let s = tax_setup();
+    let merchant = Address::generate(&s.env);
+    let customer = Address::generate(&s.env);
+    let tax_addr = Address::generate(&s.env);
+
+    s.client.set_merchant_tax(&merchant, &1_000u32, &tax_addr);
+    let payment_id = make_and_settle(&s, &customer, &merchant, 10_000);
+    // Rate doubles after settlement.
+    s.client.set_merchant_tax(&merchant, &2_000u32, &tax_addr);
+
+    let customer_before = s.token_client.balance(&customer);
+    s.client.refund_settled_payment(&merchant, &payment_id, &4_500i128);
+
+    // Half of the net is refunded with half of the 1_000 actually withheld.
+    assert_eq!(s.token_client.balance(&customer) - customer_before, 5_000);
+}
+
+#[test]
 fn test_settled_full_refund_reverses_all_tax() {
     let s = tax_setup();
     let merchant = Address::generate(&s.env);

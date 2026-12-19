@@ -263,3 +263,51 @@ fn test_unlinked_contract_ignores_registry() {
     assert!(t.try_create_payment());
     assert!(!t.try_contribute());
 }
+
+/// A scoped pause only blocks the chosen contract; other contracts keep
+/// working and `resume_contract` restores it.
+#[test]
+fn test_scoped_pause_blocks_only_target_contract() {
+    let t = TestEnvironment::setup();
+    let pid = t.completed_payment();
+    let reason = String::from_str(&t.env, "payments incident");
+
+    t.registry
+        .pause_contract(&t.quorum(), &t.payments.address, &reason);
+    assert!(t.registry.is_contract_paused(&t.payments.address));
+    assert!(!t.registry.is_paused());
+
+    assert!(t.try_create_escrow(), "escrow must keep working");
+    assert!(!t.try_create_payment(), "payments must be blocked");
+    assert!(t.try_contribute(), "rosca unaffected by payments pause");
+    // Refund still works (its own address is not paused).
+    assert!(t.try_request_refund(pid), "refund must keep working");
+
+    t.registry.resume_contract(&t.quorum(), &t.payments.address);
+    assert!(!t.registry.is_contract_paused(&t.payments.address));
+    assert!(t.try_create_payment());
+}
+
+/// Scoped pause on another contract leaves payments untouched, and a single
+/// guardian cannot pause a scoped contract.
+#[test]
+fn test_scoped_pause_quorum_and_independence() {
+    let t = TestEnvironment::setup();
+    let one = vec![&t.env, t.guardians.get(0).unwrap()];
+    let reason = String::from_str(&t.env, "rogue");
+    assert!(t
+        .registry
+        .try_pause_contract(&one, &t.payments.address, &reason)
+        .is_err());
+    assert!(!t.registry.is_contract_paused(&t.payments.address));
+
+    t.registry
+        .pause_contract(&t.quorum(), &t.escrow.address, &reason);
+    assert!(!t.try_create_escrow(), "escrow must be blocked");
+    assert!(t.try_create_payment(), "payments must keep working");
+    assert!(t.try_contribute(), "rosca must keep working");
+
+    // Global pause still blocks every linked contract.
+    t.pause_all();
+    assert!(!t.try_create_payment());
+}
