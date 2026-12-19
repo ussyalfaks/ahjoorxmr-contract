@@ -1,0 +1,20 @@
+[package]
+name = "ahjoor-address-book"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+
+[features]
+default = ["contract"]
+# Include the deployable contract implementation.  Crates that only need the
+# cross-contract client can depend on this crate with `default-features = false`.
+contract = []
+testutils = ["soroban-sdk/testutils"]

@@ -70,7 +70,7 @@ fn test_create_payment_request_stores_active_request() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &500, &Some(3), &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &500, &Some(3), &None, &None);
 
     let request = s.client.get_payment_request(&request_id).unwrap();
     assert_eq!(request.request_id, request_id);
@@ -94,10 +94,10 @@ fn test_payment_request_ids_increment() {
     let s = setup();
     let first = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None, &None);
     let second = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &200, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &200, &None, &None, &None);
     assert_eq!(second, first + 1);
 }
 
@@ -106,7 +106,7 @@ fn test_payment_request_ids_increment() {
 fn test_create_payment_request_rejects_zero_amount() {
     let s = setup();
     s.client
-        .create_payment_request(&s.merchant, &s.token_addr, &0, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &0, &None, &None, &None);
 }
 
 // ---------------------------------------------------------------------------
@@ -120,7 +120,7 @@ fn test_pay_active_request_creates_linked_payment() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &400, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &400, &None, &None, &None);
 
     let payment_id = s.client.pay_request(&customer, &request_id);
 
@@ -155,7 +155,7 @@ fn test_reuse_unlimited_request_creates_distinct_payments() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &250, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &250, &None, &None, &None);
 
     let p1 = s.client.pay_request(&alice, &request_id);
     let p2 = s.client.pay_request(&bob, &request_id);
@@ -188,7 +188,7 @@ fn test_reuse_request_up_to_max_uses() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &Some(2), &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &Some(2), &None, &None);
 
     s.client.pay_request(&customer, &request_id);
     s.client.pay_request(&customer, &request_id);
@@ -204,7 +204,7 @@ fn test_reuse_request_beyond_max_uses_rejected() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &Some(2), &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &Some(2), &None, &None);
 
     s.client.pay_request(&customer, &request_id);
     s.client.pay_request(&customer, &request_id);
@@ -225,6 +225,7 @@ fn test_pay_expired_request_rejected() {
         &100,
         &None,
         &Some(now + 100),
+        &None,
     );
 
     s.env.ledger().with_mut(|l| l.timestamp = now + 100);
@@ -240,6 +241,152 @@ fn test_pay_unknown_request_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// max_total_amount — total collected cap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_create_request_with_total_cap_exposes_remaining() {
+    let s = setup();
+    let request_id = s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &300,
+        &None,
+        &None,
+        &Some(1_000),
+    );
+
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.max_total_amount, Some(1_000));
+    assert_eq!(request.total_collected, 0);
+    assert_eq!(request.remaining_total_amount, Some(1_000));
+}
+
+#[test]
+fn test_pay_request_tracks_collected_and_remaining_under_cap() {
+    let s = setup();
+    let customer = funded_customer(&s, 1_000);
+    let request_id = s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &300,
+        &None,
+        &None,
+        &Some(1_000),
+    );
+
+    s.client.pay_request(&customer, &request_id);
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.total_collected, 300);
+    assert_eq!(request.remaining_total_amount, Some(700));
+
+    s.client.pay_request(&customer, &request_id);
+    s.client.pay_request(&customer, &request_id);
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.total_collected, 900);
+    assert_eq!(request.remaining_total_amount, Some(100));
+    assert_eq!(request.uses, 3);
+}
+
+#[test]
+fn test_pay_request_exactly_reaching_cap_allowed() {
+    let s = setup();
+    let customer = funded_customer(&s, 1_000);
+    let request_id = s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &250,
+        &None,
+        &None,
+        &Some(1_000),
+    );
+
+    for _ in 0..4 {
+        s.client.pay_request(&customer, &request_id);
+    }
+
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.total_collected, 1_000);
+    assert_eq!(request.remaining_total_amount, Some(0));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #124)")]
+fn test_pay_request_beyond_total_cap_rejected() {
+    let s = setup();
+    let customer = funded_customer(&s, 1_000);
+    let request_id = s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &300,
+        &None,
+        &None,
+        &Some(1_000),
+    );
+
+    s.client.pay_request(&customer, &request_id);
+    s.client.pay_request(&customer, &request_id);
+    s.client.pay_request(&customer, &request_id);
+    // 900 collected; another 300 would reach 1200 > 1000 → PaymentRequestCapExceeded
+    s.client.pay_request(&customer, &request_id);
+}
+
+#[test]
+fn test_pay_request_rejected_by_cap_leaves_state_unchanged() {
+    let s = setup();
+    let customer = funded_customer(&s, 1_000);
+    let request_id = s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &600,
+        &None,
+        &None,
+        &Some(1_000),
+    );
+
+    s.client.pay_request(&customer, &request_id);
+    let result = s.client.try_pay_request(&customer, &request_id);
+    assert!(result.is_err());
+
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.uses, 1);
+    assert_eq!(request.total_collected, 600);
+    assert_eq!(request.remaining_total_amount, Some(400));
+    assert_eq!(s.token_client.balance(&customer), 400);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #71)")]
+fn test_create_request_cap_below_amount_rejected() {
+    let s = setup();
+    s.client.create_payment_request(
+        &s.merchant,
+        &s.token_addr,
+        &500,
+        &None,
+        &None,
+        &Some(499),
+    );
+}
+
+#[test]
+fn test_uncapped_request_tracks_collected_without_remaining() {
+    let s = setup();
+    let customer = funded_customer(&s, 1_000);
+    let request_id = s
+        .client
+        .create_payment_request(&s.merchant, &s.token_addr, &200, &None, &None, &None);
+
+    s.client.pay_request(&customer, &request_id);
+    s.client.pay_request(&customer, &request_id);
+
+    let request = s.client.get_payment_request(&request_id).unwrap();
+    assert_eq!(request.max_total_amount, None);
+    assert_eq!(request.total_collected, 400);
+    assert_eq!(request.remaining_total_amount, None);
+}
+
+// ---------------------------------------------------------------------------
 // pay_request — deactivated request
 // ---------------------------------------------------------------------------
 
@@ -248,7 +395,7 @@ fn test_deactivate_payment_request_marks_inactive() {
     let s = setup();
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None, &None);
 
     s.client.deactivate_payment_request(&s.merchant, &request_id);
 
@@ -264,7 +411,7 @@ fn test_pay_deactivated_request_rejected() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None, &None);
 
     s.client.deactivate_payment_request(&s.merchant, &request_id);
     // PaymentRequestInactive
@@ -278,7 +425,7 @@ fn test_pay_deactivated_request_after_prior_use_leaves_state_unchanged() {
 
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None, &None);
 
     s.client.pay_request(&customer, &request_id);
     s.client.deactivate_payment_request(&s.merchant, &request_id);
@@ -298,7 +445,7 @@ fn test_deactivate_by_other_merchant_rejected() {
     let s = setup();
     let request_id = s
         .client
-        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None);
+        .create_payment_request(&s.merchant, &s.token_addr, &100, &None, &None, &None);
 
     let other = Address::generate(&s.env);
     s.client.deactivate_payment_request(&other, &request_id);

@@ -27,6 +27,8 @@ pub const MAX_SCORE: u32 = 10_000;
 pub const NEUTRAL_SCORE: u32 = 5_000;
 /// Maximum number of allowlisted sources.
 pub const MAX_SOURCES: u32 = 10;
+/// Default rate limit: signals per source per user per period (0 = unlimited).
+pub const DEFAULT_RATE_LIMIT: u32 = 0;
 
 #[cfg(feature = "contract")]
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 100_000;
@@ -52,9 +54,25 @@ pub enum ReputationError {
     InvalidScore = 6,
     /// The allowlist already holds `MAX_SOURCES` sources.
     TooManySources = 7,
+    /// Source has exceeded the max allowed signals for this user in the current
+    /// rate-limit period.
+    RateLimitExceeded = 8,
 }
 
-/// Latest signal a source reported for a user.
+/// Rate-limit configuration set by the admin.
+///
+/// When `max_signals` is `0` the limit is disabled (unlimited signals).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RateLimitConfig {
+    /// Maximum number of signals a source may submit for the same user within
+    /// one `period_ledgers`-long window. `0` means unlimited.
+    pub max_signals: u32,
+    /// Window length in ledgers. Ignored when `max_signals` is `0`.
+    pub period_ledgers: u32,
+}
+
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationSignal {
@@ -100,6 +118,11 @@ pub enum ReputationDataKey {
     UserSources(Address),
     /// ReputationSignal — (user, source) → latest signal (persistent).
     Signal(Address, Address),
+    /// RateLimitConfig — admin-configured rate-limit (instance storage).
+    RateLimit,
+    /// (ledger_window_start, count) — per-(source, user) signal counter
+    /// for the current period (persistent storage).
+    SignalCount(Address, Address),
 }
 
 #[contractevent]
@@ -124,6 +147,13 @@ pub struct ReputationSignalReported {
     pub score: u32,
 }
 
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ReputationRateLimitSet {
+    pub max_signals: u32,
+    pub period_ledgers: u32,
+}
+
 /// Interface used by other contracts to report to, or read from, the
 /// registry without depending on the contract implementation.
 #[contractclient(name = "ReputationRegistryClient")]
@@ -135,6 +165,13 @@ pub trait ReputationRegistryInterface {
     fn get_signals(env: Env, user: Address) -> Vec<ReputationSignal>;
 
     fn is_source_allowed(env: Env, source: Address) -> bool;
+
+    /// Admin: configure the rate limit applied to every source.
+    /// `max_signals = 0` disables the limit entirely.
+    fn set_rate_limit(env: Env, admin: Address, max_signals: u32, period_ledgers: u32);
+
+    /// Return the current rate-limit config, if one has been set.
+    fn get_rate_limit(env: Env) -> Option<RateLimitConfig>;
 }
 
 #[cfg(feature = "contract")]
@@ -221,10 +258,34 @@ impl ReputationRegistryContract {
             .has(&ReputationDataKey::SourceWeight(source))
     }
 
+    /// Admin: set the global rate limit for all sources.
+    ///
+    /// `max_signals` signals per source per user are allowed within any window
+    /// of `period_ledgers` ledgers.  Setting `max_signals` to `0` disables the
+    /// limit entirely (unlimited signals).  `period_ledgers` is ignored when
+    /// `max_signals` is `0`.
+    pub fn set_rate_limit(env: Env, admin: Address, max_signals: u32, period_ledgers: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        let config = RateLimitConfig { max_signals, period_ledgers };
+        env.storage().instance().set(&ReputationDataKey::RateLimit, &config);
+        Self::bump_instance(&env);
+        ReputationRateLimitSet { max_signals, period_ledgers }.publish(&env);
+    }
+
+    /// Return the current rate-limit configuration, if any has been set.
+    pub fn get_rate_limit(env: Env) -> Option<RateLimitConfig> {
+        env.storage().instance().get(&ReputationDataKey::RateLimit)
+    }
+
     /// Allowlisted source: record `user`'s latest score from that source.
     /// `raw_score` is in the source's own units; `score` is the same value
     /// normalized to `0..=MAX_SCORE` (higher is better). Replaces the
     /// source's previous signal for the user.
+    ///
+    /// When a rate limit is configured, at most `max_signals` calls per source
+    /// per user are accepted within each `period_ledgers` window.  Excess
+    /// calls are rejected with `RateLimitExceeded`.
     pub fn report_signal(env: Env, source: Address, user: Address, raw_score: i128, score: u32) {
         source.require_auth();
         Self::admin(&env);
@@ -234,6 +295,40 @@ impl ReputationRegistryContract {
         if score > MAX_SCORE {
             panic_with_error!(&env, ReputationError::InvalidScore);
         }
+
+        // ── Rate-limit check ─────────────────────────────────────────────────
+        if let Some(cfg) = env
+            .storage()
+            .instance()
+            .get::<_, RateLimitConfig>(&ReputationDataKey::RateLimit)
+        {
+            if cfg.max_signals > 0 && cfg.period_ledgers > 0 {
+                let current_ledger = env.ledger().sequence();
+                let count_key = ReputationDataKey::SignalCount(source.clone(), user.clone());
+                // (window_start_ledger, signal_count_in_window)
+                let (window_start, count): (u32, u32) = env
+                    .storage()
+                    .persistent()
+                    .get(&count_key)
+                    .unwrap_or((current_ledger, 0));
+
+                let (new_start, new_count) =
+                    if current_ledger.saturating_sub(window_start) >= cfg.period_ledgers {
+                        // The old window has expired; start a fresh one.
+                        (current_ledger, 1u32)
+                    } else {
+                        let next = count.saturating_add(1);
+                        if next > cfg.max_signals {
+                            panic_with_error!(&env, ReputationError::RateLimitExceeded);
+                        }
+                        (window_start, next)
+                    };
+
+                env.storage().persistent().set(&count_key, &(new_start, new_count));
+                Self::bump_persistent(&env, &count_key);
+            }
+        }
+        // ─────────────────────────────────────────────────────────────────────
 
         let signal = ReputationSignal {
             source: source.clone(),
@@ -501,5 +596,114 @@ mod tests {
     fn test_initialize_twice_fails() {
         let s = setup();
         s.client.initialize(&s.admin);
+    }
+
+    // ── Rate-limit tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_no_rate_limit_by_default() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        // With no rate limit configured, many reports for the same user succeed.
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000);
+        s.client.report_signal(&s.rosca, &s.user, &2, &5_000);
+        s.client.report_signal(&s.rosca, &s.user, &3, &5_000);
+        // All still visible (last one wins in the Signal store).
+        assert_eq!(s.client.get_signals(&s.user).len(), 1);
+    }
+
+    #[test]
+    fn test_set_and_get_rate_limit() {
+        let s = setup();
+        assert_eq!(s.client.get_rate_limit(), None);
+        s.client.set_rate_limit(&s.admin, &2, &100);
+        let cfg = s.client.get_rate_limit().unwrap();
+        assert_eq!(cfg.max_signals, 2);
+        assert_eq!(cfg.period_ledgers, 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #8)")]
+    fn test_rate_limit_blocks_excess_signals_same_window() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        // Allow 2 signals per 100-ledger window.
+        s.client.set_rate_limit(&s.admin, &2, &100);
+
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000); // 1st — ok
+        s.client.report_signal(&s.rosca, &s.user, &2, &5_000); // 2nd — ok
+        s.client.report_signal(&s.rosca, &s.user, &3, &5_000); // 3rd — rejected
+    }
+
+    #[test]
+    fn test_rate_limit_resets_after_period() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        // 1 signal per 10-ledger window.
+        s.client.set_rate_limit(&s.admin, &1, &10);
+
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000); // 1st — ok
+
+        // Advance the ledger beyond the window.
+        s.env.ledger().with_mut(|li| li.sequence_number += 10);
+
+        // A fresh window starts; this should succeed.
+        s.client.report_signal(&s.rosca, &s.user, &2, &6_000);
+        let sig = s.client.get_signals(&s.user).get(0).unwrap();
+        assert_eq!(sig.raw_score, 2);
+    }
+
+    #[test]
+    fn test_rate_limit_independent_per_source_and_user() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+        s.client.set_rate_limit(&s.admin, &1, &100);
+
+        let other_user = soroban_sdk::Address::generate(&s.env);
+
+        // source=rosca, user=user: 1st signal — ok
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000);
+        // source=refund, user=user: independent counter — ok
+        s.client.report_signal(&s.refund, &s.user, &1, &5_000);
+        // source=rosca, user=other_user: independent counter — ok
+        s.client.report_signal(&s.rosca, &other_user, &1, &5_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #8)")]
+    fn test_rate_limit_independent_per_source_excess() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+        s.client.set_rate_limit(&s.admin, &1, &100);
+
+        // rosca + user: 1st ok
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000);
+        // refund + user: independent, also ok
+        s.client.report_signal(&s.refund, &s.user, &1, &5_000);
+        // rosca + user: 2nd in same window — rejected
+        s.client.report_signal(&s.rosca, &s.user, &2, &5_500);
+    }
+
+    #[test]
+    fn test_zero_max_signals_disables_limit() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        // Set max_signals = 0 to disable.
+        s.client.set_rate_limit(&s.admin, &0, &100);
+
+        // Any number of signals should succeed.
+        s.client.report_signal(&s.rosca, &s.user, &1, &5_000);
+        s.client.report_signal(&s.rosca, &s.user, &2, &5_000);
+        s.client.report_signal(&s.rosca, &s.user, &3, &5_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #3)")]
+    fn test_non_admin_cannot_set_rate_limit() {
+        let s = setup();
+        let stranger = soroban_sdk::Address::generate(&s.env);
+        s.client.set_rate_limit(&stranger, &1, &100);
     }
 }
