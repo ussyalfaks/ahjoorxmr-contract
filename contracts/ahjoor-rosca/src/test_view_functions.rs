@@ -390,3 +390,24 @@ fn test_get_score_weights_unchanged_after_rejected_update() {
     assert_eq!(client.get_score_weights().on_time_weight, 5);
     assert_eq!(client.get_score_weights().completion_weight, 20);
 }
+
+// ─── #1327: private group join requests ────────────────────────────────────
+
+#[test]
+fn test_approved_join_request_adds_member_and_clears_pending() {
+    let (env, client, _admin, _token, _members) = setup_with_members(3, false, 0);
+    let requester = Address::generate(&env);
+
+    client.set_group_private(&true);
+    assert!(client.is_group_private());
+
+    client.request_to_join(&requester);
+    assert!(client.has_pending_join_request(&requester));
+    assert!(!client.get_group_info().members.contains(&requester));
+
+    client.approve_join_request(&requester);
+
+    assert!(!client.has_pending_join_request(&requester));
+    assert_eq!(client.get_pending_join_requests().len(), 0);
+    assert!(client.get_group_info().members.contains(&requester));
+}
