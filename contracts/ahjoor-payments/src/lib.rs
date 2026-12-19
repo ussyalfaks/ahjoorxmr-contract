@@ -64,6 +64,13 @@ mod refund_reserve {
     #[contractclient(name = "RefundReserveClient")]
     pub trait RefundReserveInterface {
         fn check_merchant_reserve(env: Env, merchant: Address) -> bool;
+        fn credit_reserve_from_settlement(
+            env: Env,
+            payment_contract: Address,
+            merchant: Address,
+            token: Address,
+            amount: i128,
+        );
     }
 }
 
@@ -312,6 +319,8 @@ pub enum ExtError {
     PaymentRequestExhausted = 86,
     /// tax_bps supplied to set_merchant_tax exceeds 10_000.
     TaxBpsExceedsMax = 87,
+    /// #1268: payment would push a merchant over its probation volume cap.
+    MerchantProbationCapExceeded = 88,
 }
 
 /// Domain errors for settlement batches (#1163), price-lock quotes (#1165)
@@ -1076,6 +1085,28 @@ pub struct InvoiceCountCap {
     pub max_count: u32,
 }
 
+/// Probation record for a newly approved merchant (#1268). Payments are
+/// capped at `volume_cap` in total until `ends_at` (unix seconds).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantProbation {
+    pub started_at: u64,
+    pub ends_at: u64,
+    pub volume_cap: i128,
+    pub volume_used: i128,
+}
+
+/// Probation status view for a merchant (#1268).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantProbationStatus {
+    pub active: bool,
+    pub started_at: u64,
+    pub ends_at: u64,
+    pub volume_cap: i128,
+    pub volume_used: i128,
+}
+
 /// Rolling invoice-count window state for a merchant (#804).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1291,6 +1322,10 @@ pub enum DataKey2 {
     CustomerBlockEntry(Address, Address),
     /// Persistent: per-merchant revenue dashboard summary (#226)
     MerchantSummary(Address),
+    /// Persistent: number of payments a merchant has created (#1276 period index length)
+    MerchantPaymentLedgerCount(Address),
+    /// Persistent: creation ledger of a merchant's nth payment (0-based, non-decreasing) (#1276)
+    MerchantPaymentLedger(Address, u32),
     // --- #239: Loyalty Points ---
     /// Instance: points earned per 1_000_000 units of payment token
     LoyaltyPointsPerUnit,
@@ -1570,7 +1605,10 @@ mod settlement_batches;
 mod reputation;
 pub use price_quotes::{OraclePricedPayment, PriceQuote};
 pub use security_deposits::{SecurityDeposit, SecurityDepositStatus};
-pub use settlement_batches::{PaymentSettlementBatch, MAX_SETTLEMENT_BATCH_PAGE_SIZE};
+pub use settlement_batches::{
+    MerchantStatement, PaymentSettlementBatch, MAX_SETTLEMENT_BATCH_PAGE_SIZE,
+    MAX_STATEMENT_WINDOW_LEDGERS,
+};
 
 /// #981: Pending time-locked payout address change.
 #[contracttype]
@@ -2196,6 +2234,7 @@ impl AhjoorPaymentsContract {
         // Merchant allowlist check (#58)
         Self::require_merchant_approved(&env, &merchant);
         Self::require_merchant_reserve(&env, &merchant);
+        Self::enforce_merchant_probation(&env, &merchant, amount);
 
         // Blocklist lazy-expiry check: if customer is blocked, reject unless entry expired
         if env
@@ -4431,6 +4470,87 @@ impl AhjoorPaymentsContract {
             })
     }
 
+    /// Admin sets the probation length in seconds and the total payment volume
+    /// allowed during probation for merchants approved from now on (#1268).
+    /// `length_seconds = 0` disables probation.
+    pub fn set_merchant_probation_config(
+        env: Env,
+        admin: Address,
+        length_seconds: u64,
+        volume_cap: i128,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        if volume_cap < 0 {
+            panic!("volume_cap cannot be negative");
+        }
+        if length_seconds > 0 && volume_cap == 0 {
+            panic!("volume_cap must be positive when probation is enabled");
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey4::MerchantProbationLength, &length_seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey4::MerchantProbationVolumeCap, &volume_cap);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin ends a merchant's probation early (#1268).
+    pub fn end_merchant_probation(env: Env, admin: Address, merchant: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+
+        let key = DataKey4::MerchantProbation(merchant);
+        let mut probation: MerchantProbation = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No probation record for merchant");
+        let now = env.ledger().timestamp();
+        if now >= probation.ends_at {
+            panic!("Probation already ended");
+        }
+
+        probation.ends_at = now;
+        env.storage().persistent().set(&key, &probation);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Returns a merchant's probation status (#1268). A merchant that was never
+    /// on probation returns an inactive, zeroed status.
+    pub fn get_merchant_probation(env: Env, merchant: Address) -> MerchantProbationStatus {
+        let now = env.ledger().timestamp();
+        match env
+            .storage()
+            .persistent()
+            .get::<_, MerchantProbation>(&DataKey4::MerchantProbation(merchant))
+        {
+            Some(p) => MerchantProbationStatus {
+                active: now < p.ends_at,
+                started_at: p.started_at,
+                ends_at: p.ends_at,
+                volume_cap: p.volume_cap,
+                volume_used: p.volume_used,
+            },
+            None => MerchantProbationStatus {
+                active: false,
+                started_at: 0,
+                ends_at: 0,
+                volume_cap: 0,
+                volume_used: 0,
+            },
+        }
+    }
+
     /// Propose a new admin address. Only the current admin can propose.
     pub fn propose_admin_transfer(env: Env, proposed_admin: Address) {
         Self::require_not_paused(&env);
@@ -6279,6 +6399,16 @@ impl AhjoorPaymentsContract {
             panic!("Merchant collateral below minimum required");
         }
 
+        // #1268: a merchant moving into the approved state starts probation
+        let was_approved: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantApproved(merchant.clone()))
+            .unwrap_or(false);
+        if !was_approved {
+            Self::start_merchant_probation(&env, &merchant);
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::MerchantApproved(merchant), &true);
@@ -7097,6 +7227,35 @@ impl AhjoorPaymentsContract {
         env.storage()
             .persistent()
             .get(&DataKey3::PendingPayoutChange(merchant))
+    }
+
+    // ── #1269: Auto-fund the merchant's refund reserve from settlements ──────
+
+    /// Merchant opts in to depositing `bps` of each settlement into its
+    /// ahjoor-refund merchant reserve. `bps = 0` opts out. Max 10_000.
+    pub fn set_reserve_contribution_bps(env: Env, merchant: Address, bps: u32) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+        if bps > 10_000 {
+            panic!("Reserve contribution bps cannot exceed 10000");
+        }
+        let key = DataKey4::MerchantReserveContributionBps(merchant.clone());
+        if bps == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &bps);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+        events::emit_reserve_contribution_set(&env, merchant, bps);
+    }
+
+    pub fn get_reserve_contribution_bps(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MerchantReserveContributionBps(merchant))
+            .unwrap_or(0)
     }
 
     // ── #1051: Rolling reserve on merchant settlements ────────────────────────
@@ -9782,12 +9941,101 @@ impl AhjoorPaymentsContract {
             Self::hold_rolling_reserve(env, &payment.merchant, &payment.token, net_amount)
         };
 
-        let split_transfers = Self::distribute_net_payment(env, payment, net_amount - reserve_hold);
+        // #1269: deposit the merchant's opted-in share into its refund reserve.
+        let reserve_contribution = if has_split_recipients {
+            0
+        } else {
+            Self::contribute_to_refund_reserve(
+                env,
+                payment_id,
+                &payment.merchant,
+                &payment.token,
+                net_amount - reserve_hold,
+            )
+        };
+
+        let split_transfers = Self::distribute_net_payment(
+            env,
+            payment,
+            net_amount - reserve_hold - reserve_contribution,
+        );
         if split_transfers.len() > 0 {
             events::emit_payment_split_completed(env, payment_id, split_transfers);
         }
 
         Self::finish_finalize_payment(env, payment_id, payment, net_amount);
+    }
+
+    /// #1269: Deposits the merchant's opted-in share of `payout` into its
+    /// ahjoor-refund merchant reserve. Returns the amount deposited, or 0 when
+    /// the merchant has not opted in, no refund contract is configured, or the
+    /// deposit failed. A failed deposit emits `reserve_contribution_failed` and
+    /// the settlement continues without it.
+    fn contribute_to_refund_reserve(
+        env: &Env,
+        payment_id: u32,
+        merchant: &Address,
+        token: &Address,
+        payout: i128,
+    ) -> i128 {
+        let bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MerchantReserveContributionBps(merchant.clone()))
+            .unwrap_or(0);
+        if bps == 0 || payout <= 0 {
+            return 0;
+        }
+        let refund_addr: Address = match env
+            .storage()
+            .instance()
+            .get::<DataKey2, Address>(&DataKey2::RefundContract)
+        {
+            Some(addr) => addr,
+            None => return 0,
+        };
+        let amount = payout * bps as i128 / 10_000;
+        if amount <= 0 {
+            return 0;
+        }
+
+        // The refund contract credits its accounting first. Tokens follow in
+        // this same transaction, so if the credit fails it is rolled back
+        // above and no tokens move.
+        let credit = refund_reserve::RefundReserveClient::new(env, &refund_addr)
+            .try_credit_reserve_from_settlement(
+                &env.current_contract_address(),
+                merchant,
+                token,
+                &amount,
+            );
+        match credit {
+            Ok(Ok(())) => {
+                token::Client::new(env, token).transfer(
+                    &env.current_contract_address(),
+                    &refund_addr,
+                    &amount,
+                );
+                events::emit_reserve_contributed(
+                    env,
+                    payment_id,
+                    merchant.clone(),
+                    token.clone(),
+                    amount,
+                );
+                amount
+            }
+            _ => {
+                events::emit_reserve_contribution_failed(
+                    env,
+                    payment_id,
+                    merchant.clone(),
+                    token.clone(),
+                    amount,
+                );
+                0
+            }
+        }
     }
 
     /// Status transition, receipt, stats and tier bookkeeping shared by the
@@ -10385,6 +10633,66 @@ impl AhjoorPaymentsContract {
         );
     }
 
+    /// Starts a probation window for a newly approved merchant (#1268).
+    /// No-op when probation is disabled (length 0).
+    fn start_merchant_probation(env: &Env, merchant: &Address) {
+        let length: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey4::MerchantProbationLength)
+            .unwrap_or(0);
+        if length == 0 {
+            return;
+        }
+        let volume_cap: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey4::MerchantProbationVolumeCap)
+            .unwrap_or(0);
+        let now = env.ledger().timestamp();
+        let key = DataKey4::MerchantProbation(merchant.clone());
+        env.storage().persistent().set(
+            &key,
+            &MerchantProbation {
+                started_at: now,
+                ends_at: now.saturating_add(length),
+                volume_cap,
+                volume_used: 0,
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Enforces the probation volume cap and records the payment (#1268).
+    /// No-op once probation has ended or if the merchant never had one.
+    fn enforce_merchant_probation(env: &Env, merchant: &Address, amount: i128) {
+        let key = DataKey4::MerchantProbation(merchant.clone());
+        let mut probation: MerchantProbation = match env.storage().persistent().get(&key) {
+            Some(p) => p,
+            None => return,
+        };
+        if env.ledger().timestamp() >= probation.ends_at {
+            return;
+        }
+
+        let new_volume = probation.volume_used.saturating_add(amount);
+        if new_volume > probation.volume_cap {
+            panic_with_error!(env, ExtError::MerchantProbationCapExceeded);
+        }
+
+        probation.volume_used = new_volume;
+        env.storage().persistent().set(&key, &probation);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
     /// Validates merchant is approved or open mode is enabled.
     fn require_merchant_approved(env: &Env, merchant: &Address) {
         // Always enforce ban/suspension regardless of open mode
@@ -10604,6 +10912,22 @@ impl AhjoorPaymentsContract {
         let mut s = Self::load_merchant_stats(env, merchant);
         s.payments_created += 1;
         Self::save_merchant_stats(env, merchant, &s);
+
+        // #1276: Record the creation ledger so period counts can be derived.
+        let count_key = DataKey2::MerchantPaymentLedgerCount(merchant.clone());
+        let n: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let ledger_key = DataKey2::MerchantPaymentLedger(merchant.clone(), n);
+        env.storage()
+            .persistent()
+            .set(&ledger_key, &env.ledger().sequence());
+        env.storage().persistent().set(&count_key, &(n + 1));
+        for key in [&ledger_key, &count_key] {
+            env.storage().persistent().extend_ttl(
+                key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
 
         // #226: Track pending count in MerchantSummary
         let key = DataKey2::MerchantSummary(merchant.clone());
@@ -11409,6 +11733,53 @@ impl AhjoorPaymentsContract {
             summary.failed_count,
             summary.pending_count,
         )
+    }
+
+    /// #1276: Number of payments a merchant created with creation ledger in
+    /// `[from_ledger, to_ledger]` (inclusive).
+    pub fn get_merchant_payments_in_range(
+        env: Env,
+        merchant: Address,
+        from_ledger: u32,
+        to_ledger: u32,
+    ) -> u32 {
+        if from_ledger > to_ledger {
+            panic!("InvalidLedgerRange");
+        }
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::MerchantPaymentLedgerCount(merchant.clone()))
+            .unwrap_or(0);
+        // Creation ledgers are non-decreasing by index, so both bounds are binary searches.
+        let lower = Self::merchant_payment_lower_bound(&env, &merchant, total, from_ledger as u64);
+        let upper =
+            Self::merchant_payment_lower_bound(&env, &merchant, total, to_ledger as u64 + 1);
+        upper - lower
+    }
+
+    /// Smallest index `i` in `[0, total)` whose creation ledger is `>= target`, or `total`.
+    fn merchant_payment_lower_bound(
+        env: &Env,
+        merchant: &Address,
+        total: u32,
+        target: u64,
+    ) -> u32 {
+        let (mut lo, mut hi) = (0u32, total);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ledger: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey2::MerchantPaymentLedger(merchant.clone(), mid))
+                .unwrap_or(0);
+            if (ledger as u64) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// Admin resets a merchant's dashboard counters.
@@ -14870,6 +15241,9 @@ mod test_dispute_cap;
 mod test_settlement_batches;
 
 #[cfg(test)]
+mod test_merchant_statement;
+
+#[cfg(test)]
 mod test_beneficiary;
 
 #[cfg(test)]
@@ -14961,6 +15335,7 @@ mod test;
 mod test_appeal_rejection_cooldown;
 mod test_get_withdrawal_limit;
 mod test_get_max_invoices_per_period;
+mod test_merchant_probation;
 mod test_get_default_withdrawal_limits;
 mod test_get_payment_expiry_bounds;
 #[cfg(test)]
