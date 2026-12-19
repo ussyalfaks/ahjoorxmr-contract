@@ -6,7 +6,7 @@ use soroban_sdk::{
     Address, Bytes, Env, String, TryIntoVal, Vec,
 };
 
-use crate::{AssetIdentity, TokenWhitelistContract, TokenWhitelistContractClient};
+use crate::{AssetIdentity, SacAssetFlags, TokenWhitelistContract, TokenWhitelistContractClient};
 
 struct Setup {
     env: Env,
@@ -56,7 +56,7 @@ fn sac_address(env: &Env, asset: xdr::Asset) -> Address {
 #[test]
 fn test_add_sac_token_alphanum4_stores_identity() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
 
     assert!(s.client.is_whitelisted(&s.sac));
     assert_eq!(
@@ -77,7 +77,7 @@ fn test_add_sac_token_alphanum12_stores_identity() {
         }),
     );
 
-    s.client.add_sac_token(&s.admin, &token, &code(&s.env, "LONGCODE"), &issuer);
+    s.client.add_sac_token(&s.admin, &token, &code(&s.env, "LONGCODE"), &issuer, &SacAssetFlags::default(), &false);
 
     assert!(s.client.is_whitelisted(&token));
     let identity = s.client.get_asset_identity(&token).unwrap();
@@ -105,8 +105,8 @@ fn test_add_sac_token_max_length_codes() {
         }),
     );
 
-    s.client.add_sac_token(&s.admin, &token4, &code(&s.env, "USDC"), &issuer);
-    s.client.add_sac_token(&s.admin, &token12, &code(&s.env, "ABCDEFGHIJ12"), &issuer);
+    s.client.add_sac_token(&s.admin, &token4, &code(&s.env, "USDC"), &issuer, &SacAssetFlags::default(), &false);
+    s.client.add_sac_token(&s.admin, &token12, &code(&s.env, "ABCDEFGHIJ12"), &issuer, &SacAssetFlags::default(), &false);
 
     assert!(s.client.is_whitelisted(&token4));
     assert!(s.client.is_whitelisted(&token12));
@@ -125,7 +125,7 @@ fn test_get_asset_identity_none_for_address_only_listing() {
 #[test]
 fn test_remove_token_clears_asset_identity() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
     s.client.remove_token(&s.admin, &s.sac);
 
     assert!(!s.client.is_whitelisted(&s.sac));
@@ -138,7 +138,7 @@ fn test_remove_token_clears_asset_identity() {
 #[should_panic(expected = "Error(Contract, #20)")]
 fn test_add_sac_token_rejects_wrong_code() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aab"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aab"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn test_add_sac_token_rejects_wrong_code() {
 fn test_add_sac_token_rejects_wrong_issuer() {
     let s = setup();
     let (other_issuer, _) = account(&s.env, 3);
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &other_issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &other_issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
@@ -154,28 +154,28 @@ fn test_add_sac_token_rejects_wrong_issuer() {
 fn test_add_sac_token_rejects_look_alike_contract() {
     let s = setup();
     let look_alike = Address::generate(&s.env);
-    s.client.add_sac_token(&s.admin, &look_alike, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &look_alike, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #18)")]
 fn test_add_sac_token_rejects_empty_code() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, ""), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, ""), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #18)")]
 fn test_add_sac_token_rejects_code_longer_than_12() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "ABCDEFGHIJKLM"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "ABCDEFGHIJKLM"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #18)")]
 fn test_add_sac_token_rejects_non_alphanumeric_code() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "US-D"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "US-D"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn test_add_sac_token_rejects_contract_issuer() {
     let s = setup();
     // `Address::generate` yields a contract (C...) address, not an account.
     let contract_issuer = Address::generate(&s.env);
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &contract_issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &contract_issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
@@ -192,15 +192,15 @@ fn test_add_sac_token_rejects_contract_issuer() {
 fn test_add_sac_token_rejects_non_admin() {
     let s = setup();
     let stranger = Address::generate(&s.env);
-    s.client.add_sac_token(&stranger, &s.sac, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&stranger, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
 #[should_panic(expected = "Token already whitelisted")]
 fn test_add_sac_token_rejects_duplicate() {
     let s = setup();
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer);
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
 }
 
 #[test]
@@ -211,5 +211,5 @@ fn test_add_sac_token_rejects_when_multisig_enabled() {
     signers.push_back(Address::generate(&s.env));
     signers.push_back(Address::generate(&s.env));
     s.client.init_multisig(&s.admin, &signers, &2);
-    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer);
+    s.client.add_sac_token(&s.admin, &s.sac, &code(&s.env, "aaa"), &s.issuer, &SacAssetFlags::default(), &false);
 }

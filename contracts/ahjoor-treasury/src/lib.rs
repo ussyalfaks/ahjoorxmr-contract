@@ -58,6 +58,8 @@ enum DataKey {
     Admin,
     PendingAdmin,
     Distribution,
+    /// Per-token share list overriding the default `Distribution`.
+    TokenDistribution(Address),
 }
 
 #[contractevent(topics = ["distribution_set"])]
@@ -65,6 +67,23 @@ enum DataKey {
 pub struct DistributionSet {
     pub admin: Address,
     pub shares: Vec<Share>,
+}
+
+#[contractevent(topics = ["token_distribution_set"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenDistributionSet {
+    pub admin: Address,
+    #[topic]
+    pub token: Address,
+    pub shares: Vec<Share>,
+}
+
+#[contractevent(topics = ["token_distribution_cleared"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenDistributionCleared {
+    pub admin: Address,
+    #[topic]
+    pub token: Address,
 }
 
 #[contractevent(topics = ["fees_distributed"])]
@@ -103,7 +122,9 @@ impl TreasuryContract {
     pub fn set_distribution(env: Env, admin: Address, shares: Vec<Share>) {
         Self::require_admin(&env, &admin);
         Self::validate_shares(&env, &shares);
-        env.storage().instance().set(&DataKey::Distribution, &shares);
+        env.storage()
+            .instance()
+            .set(&DataKey::Distribution, &shares);
         Self::bump(&env);
         DistributionSet { admin, shares }.publish(&env);
     }
@@ -115,15 +136,52 @@ impl TreasuryContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    /// Sets a share list used for `token` instead of the default distribution.
+    /// Same validation rules as `set_distribution`.
+    pub fn set_token_distribution(env: Env, admin: Address, token: Address, shares: Vec<Share>) {
+        Self::require_admin(&env, &admin);
+        Self::validate_shares(&env, &shares);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TokenDistribution(token.clone()), &shares);
+        Self::bump(&env);
+        TokenDistributionSet {
+            admin,
+            token,
+            shares,
+        }
+        .publish(&env);
+    }
+
+    /// Removes the per-token override so `token` falls back to the default.
+    pub fn clear_token_distribution(env: Env, admin: Address, token: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TokenDistribution(token.clone()));
+        Self::bump(&env);
+        TokenDistributionCleared { admin, token }.publish(&env);
+    }
+
+    /// The per-token override for `token`, if one is set.
+    pub fn get_token_distribution(env: Env, token: Address) -> Option<Vec<Share>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TokenDistribution(token))
+    }
+
+    /// The share list that applies to `token`: its override when present,
+    /// otherwise the default distribution (empty if neither is set).
+    pub fn get_effective_distribution(env: Env, token: Address) -> Vec<Share> {
+        Self::effective_shares(&env, &token).unwrap_or_else(|| Vec::new(&env))
+    }
+
     /// Permissionless: pays out the treasury's entire balance of `token`
-    /// according to the configured distribution. Returns the amount paid out.
+    /// according to the token's override, or the default distribution. Returns the amount paid out.
     /// No auth needed: funds can only ever move to the admin-configured
     /// recipients.
     pub fn distribute(env: Env, token: Address) -> i128 {
-        let shares: Vec<Share> = env
-            .storage()
-            .instance()
-            .get(&DataKey::Distribution)
+        let shares: Vec<Share> = Self::effective_shares(&env, &token)
             .unwrap_or_else(|| panic_with_error!(&env, TreasuryError::DistributionNotSet));
 
         let this = env.current_contract_address();
@@ -143,8 +201,12 @@ impl TreasuryContract {
             };
             if amount > 0 {
                 client.transfer(&this, &share.recipient, &amount);
-                FeePayout { token: token.clone(), recipient: share.recipient.clone(), amount }
-                    .publish(&env);
+                FeePayout {
+                    token: token.clone(),
+                    recipient: share.recipient.clone(),
+                    amount,
+                }
+                .publish(&env);
             }
             paid += amount;
         }
@@ -156,7 +218,7 @@ impl TreasuryContract {
 
     /// Preview of what `distribute(token)` would pay each recipient now.
     pub fn preview_distribution(env: Env, token: Address) -> Vec<(Address, i128)> {
-        let shares = Self::get_distribution(env.clone());
+        let shares = Self::get_effective_distribution(env.clone(), token.clone());
         let mut out = Vec::new(&env);
         if shares.is_empty() {
             return out;
@@ -180,7 +242,9 @@ impl TreasuryContract {
 
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) {
         Self::require_admin(&env, &admin);
-        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
         Self::bump(&env);
     }
 
@@ -203,6 +267,17 @@ impl TreasuryContract {
     }
 
     // ── internals ────────────────────────────────────────────────────────────
+
+    fn effective_shares(env: &Env, token: &Address) -> Option<Vec<Share>> {
+        let key = DataKey::TokenDistribution(token.clone());
+        if let Some(shares) = env.storage().persistent().get::<_, Vec<Share>>(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
+            return Some(shares);
+        }
+        env.storage().instance().get(&DataKey::Distribution)
+    }
 
     fn require_admin(env: &Env, caller: &Address) {
         caller.require_auth();

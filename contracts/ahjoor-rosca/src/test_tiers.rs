@@ -71,6 +71,7 @@ fn test_tiered_contributions() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
@@ -140,6 +141,7 @@ fn test_invalid_tier_rejected() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
@@ -188,6 +190,7 @@ fn test_mixed_tiers_pot_size() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
@@ -292,6 +295,7 @@ fn test_create_group_tiered_and_join() {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );
@@ -362,6 +366,7 @@ fn test_join_group_tiered() {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );
@@ -440,6 +445,7 @@ fn test_request_tier_change_and_apply_pending() {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );
@@ -524,6 +530,7 @@ fn test_tier_change_not_immediate() {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );

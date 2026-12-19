@@ -35,10 +35,13 @@ pub(crate) const MAX_UPCOMING_PAYOUTS: u32 = 50;
 pub mod types;
 pub use types::*;
 
+mod admin_rotation;
 mod audit_trail;
 mod bans;
 mod charter;
+mod admin_commission;
 mod contribution_amount;
+mod round_duration;
 mod cycle_limit;
 mod errors;
 mod escrow_client;
@@ -47,12 +50,17 @@ mod holdback;
 mod internals;
 mod join_requests;
 mod keeper_bounty;
+mod kyc;
 mod metadata;
 mod obligations;
 mod payout_escrow;
 mod payout_split;
 mod penalty_waiver;
+mod proposal_cancel;
+mod proposal_guard;
+pub use proposal_guard::ProposalDeposit;
 mod reputation;
+pub use reputation::RegistryFailureMode;
 mod round_extension;
 pub mod savings_goal_tracking;
 pub mod savings_goal_tracking_impl;
@@ -74,7 +82,7 @@ mod migration_client;
 pub use migration_client::RoscaMigrationClient;
 pub use obligations::RoscaObligationClient;
 
-use crate::errors::{Error, ExtError, ExtError2, ExtError3};
+use crate::errors::{Error, ExtError, ExtError2, ExtError3, ExtError4};
 
 /// Every co-admin permission, each backed by one `ahjoor_common::roles` role.
 const ALL_CO_ADMIN_PERMISSIONS: [CoAdminPermission; 7] = [
@@ -283,6 +291,12 @@ impl AhjoorContract {
             &DataKey::MemberContributions,
             &Map::<Address, i128>::new(&env),
         );
+
+        // Admin commission: capped at creation and changed only by governance.
+        let admin_commission_bps = admin_commission::validate(&env, config.admin_commission_bps as i128);
+        env.storage()
+            .instance()
+            .set(&DataKey6::AdminCommissionBps, &admin_commission_bps);
 
         // Protocol Fee Configuration
         env.storage()
@@ -752,6 +766,60 @@ impl AhjoorContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    // ─── #1291: Credit-score-priced insurance ─────────────────────────────────
+
+    /// Admin: base insurance contribution rate (bps of each contribution)
+    /// auto-deducted into the insurance pool. 0 disables the deduction.
+    pub fn set_insurance_contribution_bps(env: Env, admin: Address, bps: u32) {
+        internals::check_not_paused(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        insurance_pricing::set_base_rate_bps(&env, bps);
+        events::emit_insurance_rate_set(&env, bps);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_insurance_contribution_bps(env: Env) -> u32 {
+        insurance_pricing::base_rate_bps(&env)
+    }
+
+    /// Admin: credit score bands scaling the base insurance rate. Bands must
+    /// be strictly ascending by `min_score`, with `multiplier_bps` in
+    /// 1..=100_000 (10_000 = 1x). Members below the lowest band pay the base
+    /// rate. An empty list clears the bands.
+    pub fn set_insurance_score_bands(env: Env, admin: Address, bands: Vec<InsuranceScoreBand>) {
+        internals::check_not_paused(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        insurance_pricing::set_bands(&env, &bands);
+        events::emit_insurance_bands_set(&env, bands);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_insurance_score_bands(env: Env) -> Vec<InsuranceScoreBand> {
+        insurance_pricing::bands(&env)
+    }
+
+    /// Effective insurance contribution rate (bps) `member` pays, after
+    /// applying their credit score band to the base rate.
+    pub fn get_member_insurance_rate(env: Env, member: Address) -> u32 {
+        insurance_pricing::member_rate_bps(&env, &member)
+    }
+
+    // ─── #1297: Contribution pre-flight ──────────────────────────────────────
+
+    /// Read-only: whether `contribute(member, token, amount)` would succeed
+    /// right now, or the first reason it would be rejected. Mirrors the
+    /// checks in `contribute`, including the token balance needed to cover
+    /// the contribution plus the insurance deduction.
+    pub fn can_contribute(env: Env, member: Address, amount: i128, token: Address) -> ContributeCheck {
+        contribute_check::evaluate(&env, &member, amount, &token)
+    }
+
     pub fn get_insurance_pool(env: Env) -> i128 {
         env.storage()
             .instance()
@@ -992,12 +1060,9 @@ impl AhjoorContract {
             }
         }
 
-        // Calculate insurance auto-deduction if configured
-        let insurance_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey2::InsuranceContributionBps)
-            .unwrap_or(0);
+        // Calculate insurance auto-deduction if configured; #1291: priced by
+        // the contributor's credit score band.
+        let insurance_bps: u32 = insurance_pricing::member_rate_bps(&env, &contributor);
         let insurance_deduction = if insurance_bps > 0 {
             (amount_to_transfer * insurance_bps as i128) / 10_000
         } else {
@@ -4060,7 +4125,23 @@ impl AhjoorContract {
             .expect("Admin not set");
         admin.require_auth();
 
+        kyc::require_attested(&env, &new_member);
         internals::add_member_internal(&env, &new_member);
+    }
+
+    /// Admin sets (or clears with `None`) the KYC attestation issuer that
+    /// members must be attested by before joining this group.
+    pub fn set_kyc_issuer(env: Env, admin: Address, issuer: Option<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        kyc::set_issuer(&env, &issuer);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_kyc_issuer(env: Env) -> Option<Address> {
+        kyc::issuer(&env)
     }
 
     // ── Private Groups / Join Requests ────────────────────────────────────────
@@ -4094,6 +4175,9 @@ impl AhjoorContract {
         internals::check_not_frozen(&env);
         requester.require_auth();
         join_requests::request(&env, &requester);
+        // Checked after the request's own validation so its errors keep
+        // precedence; a failure reverts the recorded request.
+        reputation::require_min_combined_score(&env, &requester);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -4118,6 +4202,7 @@ impl AhjoorContract {
             .expect("Admin not set");
         admin.require_auth();
         join_requests::approve(&env, &requester);
+        kyc::require_attested(&env, &requester);
         internals::add_member_internal(&env, &requester);
     }
 
@@ -4531,6 +4616,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data: None,
             required_quorum,
+            discussion_hash: None,
         };
 
         let mut proposals: Map<u32, Proposal> = env
@@ -4573,6 +4659,7 @@ impl AhjoorContract {
             member,
             current_time,
             deadline,
+            None,
         );
         env.storage()
             .instance()
@@ -4600,6 +4687,7 @@ impl AhjoorContract {
             nominee.clone(),
             voting_duration,
             None,
+            None,
         );
 
         events::emit_no_confidence_proposed(&env, proposal_id, proposer, nominee);
@@ -4624,6 +4712,7 @@ impl AhjoorContract {
             proposer,
             voting_duration,
             Some(new_amount),
+            None,
         )
     }
 
@@ -4656,7 +4745,35 @@ impl AhjoorContract {
             target_member,
             voting_duration,
             execution_data,
+            None,
         );
+    }
+
+    /// #1294: Same as `create_proposal`, but attaches an optional hash of the
+    /// off-chain discussion (e.g. sha256 of a forum thread or doc) so voters
+    /// can verify which discussion the proposal refers to. Returns the id.
+    pub fn create_proposal_with_discussion(
+        env: Env,
+        creator: Address,
+        proposal_type: ProposalType,
+        description: soroban_sdk::String,
+        target_member: Address,
+        voting_duration: u64,
+        execution_data: Option<i128>,
+        discussion_hash: Option<BytesN<32>>,
+    ) -> u32 {
+        internals::check_not_paused(&env);
+        creator.require_auth();
+        Self::create_proposal_internal(
+            &env,
+            creator,
+            proposal_type,
+            description,
+            target_member,
+            voting_duration,
+            execution_data,
+            discussion_hash,
+        )
     }
 
     /// Shared body of `create_proposal` and the typed proposal helpers
@@ -4670,6 +4787,7 @@ impl AhjoorContract {
         target_member: Address,
         voting_duration: u64,
         execution_data: Option<i128>,
+        discussion_hash: Option<BytesN<32>>,
     ) -> u32 {
         let env = env.clone();
         let members: Vec<Address> = env
@@ -4702,6 +4820,15 @@ impl AhjoorContract {
             ProposalType::ChangeContributionAmount => match execution_data {
                 Some(amount) => contribution_amount::validate(&env, amount),
                 None => panic_with_error!(&env, ExtError3::InvalidContributionAmount),
+            },
+            ProposalType::ChangeRoundDuration => {
+                round_duration::validate(&env, execution_data);
+            }
+            ProposalType::ChangeAdminCommission => match execution_data {
+                Some(bps) => {
+                    admin_commission::validate(&env, bps);
+                }
+                None => panic_with_error!(&env, ExtError4::InvalidAdminCommission),
             },
             _ => {}
         }
@@ -4749,6 +4876,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data,
             required_quorum,
+            discussion_hash,
         };
 
         let mut proposals: Map<u32, Proposal> = env
@@ -4775,6 +4903,8 @@ impl AhjoorContract {
             .instance()
             .set(&DataKey::ProposalCounter, &proposal_counter);
 
+        proposal_guard::on_create(&env, &creator, proposal_id);
+
         events::emit_prop_new(
             &env,
             proposal_id,
@@ -4782,6 +4912,7 @@ impl AhjoorContract {
             target_member,
             current_time,
             deadline,
+            proposal.discussion_hash.clone(),
         );
 
         env.storage()
@@ -5332,6 +5463,8 @@ impl AhjoorContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Proposals, &proposals);
+            // Voting ended without quorum: the proposal expired.
+            proposal_guard::on_settle(&env, &proposal.creator, proposal_id, false);
             events::emit_prop_rej(
                 &env,
                 proposal_id,
@@ -5348,6 +5481,7 @@ impl AhjoorContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Proposals, &proposals);
+            proposal_guard::on_settle(&env, &proposal.creator, proposal_id, true);
             events::emit_prop_rej(
                 &env,
                 proposal_id,
@@ -5359,6 +5493,9 @@ impl AhjoorContract {
         }
 
         proposal.status = ProposalStatus::Approved;
+        // Quorum reached and passed: voting is over, so free the creator's
+        // slot and refund the deposit regardless of the execution path below.
+        proposal_guard::on_settle(&env, &proposal.creator, proposal_id, true);
 
         match proposal.proposal_type {
             ProposalType::PenaltyAppeal => {
@@ -5420,6 +5557,12 @@ impl AhjoorContract {
                     None => panic_with_error!(&env, ExtError3::InvalidContributionAmount),
                 };
                 contribution_amount::schedule(&env, proposal_id, amount);
+            }
+            ProposalType::ChangeRoundDuration => {
+                round_duration::schedule(&env, proposal.execution_data);
+            }
+            ProposalType::ChangeAdminCommission => {
+                admin_commission::apply_proposal(&env, proposal.execution_data);
             }
             ProposalType::MemberFreeze => {
                 let mut reasons: Map<u32, BytesN<32>> = env
@@ -5508,6 +5651,98 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    // ── Proposal spam controls (#1295, #1296) ────────────────────────────────
+
+    /// Admin: cap the number of proposals one member may have open at once.
+    /// 0 removes the cap.
+    pub fn set_max_open_proposals(env: Env, admin: Address, max_open: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_guard::set_max_open(&env, max_open);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_max_open_proposals(env: Env) -> u32 {
+        proposal_guard::max_open(&env)
+    }
+
+    /// Number of proposals `member` has created that are still open.
+    pub fn get_open_proposal_count(env: Env, member: Address) -> u32 {
+        proposal_guard::open_count(&env, &member)
+    }
+
+    /// Admin: set the deposit (in the group's base token) required to create
+    /// a proposal. 0 disables it. Applies to proposals created afterwards.
+    pub fn set_proposal_deposit(env: Env, admin: Address, amount: i128) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_guard::set_deposit_amount(&env, amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_proposal_deposit_amount(env: Env) -> i128 {
+        proposal_guard::deposit_amount(&env)
+    }
+
+    /// The deposit still held for `proposal_id`, if any.
+    pub fn get_proposal_deposit(env: Env, proposal_id: u32) -> Option<ProposalDeposit> {
+        proposal_guard::get_deposit(&env, proposal_id)
+    }
+
+    // ── Proposal cancellation (#1290) ────────────────────────────────────────
+
+    /// Creator or admin: cancel a `Pending` proposal before its voting window
+    /// ends. Allowed while no vote has been cast, or within the cancellation
+    /// cutoff after creation once votes exist. The proposal is marked
+    /// `Cancelled` and can no longer be voted on or executed. Its deposit is
+    /// refunded when the creator cancels and forfeited to the reward pool
+    /// when the admin cancels another member's proposal.
+    pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u32) {
+        internals::check_not_paused(&env);
+        caller.require_auth();
+        proposal_cancel::cancel(&env, &caller, proposal_id);
+    }
+
+    /// Admin: seconds after creation during which a proposal that already
+    /// has votes can still be cancelled. 0 (default) allows cancelling only
+    /// proposals with no votes.
+    pub fn set_proposal_cancel_cutoff(env: Env, admin: Address, cutoff_secs: u64) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        proposal_cancel::set_cutoff(&env, cutoff_secs);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_proposal_cancel_cutoff(env: Env) -> u64 {
+        proposal_cancel::cutoff(&env)
+    }
+
+    // ── Admin rotation (#1293) ───────────────────────────────────────────────
+
+    /// Admin: opt the group into rotating the admin role at every cycle start.
+    /// Only allowed while the group is still forming (round 0, nothing paid).
+    /// `order` defaults to the member list; banned, exited, removed or
+    /// suspended members are skipped when the role moves.
+    pub fn enable_admin_rotation(env: Env, admin: Address, order: Option<Vec<Address>>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        admin_rotation::enable(&env, order);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// The rotation order, or `None` if rotation is not enabled.
+    pub fn get_admin_rotation_order(env: Env) -> Option<Vec<Address>> {
+        admin_rotation::get_order(&env)
     }
 
     pub fn set_quorum_per_type(
@@ -6639,6 +6874,95 @@ impl AhjoorContract {
         }
     }
 
+    /// Cumulative cash position of `member` across all cycles, in the base
+    /// token. Reads existing storage only; see `MemberNetPosition` for how
+    /// each component is derived.
+    pub fn get_member_net_position(env: Env, member: Address) -> MemberNetPosition {
+        let contributed: i128 = env
+            .storage()
+            .instance()
+            .get::<_, Map<Address, i128>>(&DataKey::MemberCollected)
+            .unwrap_or(Map::new(&env))
+            .get(member.clone())
+            .unwrap_or(0);
+
+        let base_token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let payout_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey5::MemberPayoutCount(member.clone()))
+            .unwrap_or(0);
+        let mut received: i128 = 0;
+        for i in 0..payout_count {
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, MemberPayoutEntry>(&DataKey5::MemberPayoutEntry(member.clone(), i))
+            {
+                if entry.token == base_token {
+                    received += entry.amount;
+                }
+            }
+        }
+
+        let current_round: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentRound)
+            .unwrap_or(0);
+        let mut penalties: i128 = 0;
+        for round in 0..=current_round {
+            if let Some(record) = penalty_waiver::get_collected(&env, &member, round) {
+                if !record.refunded {
+                    penalties += record.amount;
+                }
+            }
+        }
+
+        let mut bonuses: i128 = env
+            .storage()
+            .instance()
+            .get::<_, Map<Address, i128>>(&DataKey::ClaimedRewards)
+            .unwrap_or(Map::new(&env))
+            .get(member.clone())
+            .unwrap_or(0);
+        for cycle in 0..=streak::current_cycle(&env) {
+            if let Some(allocation) = streak::get_allocation(&env, cycle) {
+                let claimed: bool = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey5::StreakClaimed(cycle, member.clone()))
+                    .unwrap_or(false);
+                if claimed {
+                    bonuses += allocation.per_member_amount;
+                }
+            }
+        }
+
+        let outstanding_loans: i128 = match env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey3::MemberOutstandingLoan(member.clone()))
+        {
+            Some(loan_id) if loan_id > 0 => env
+                .storage()
+                .persistent()
+                .get::<_, EmergencyLoan>(&DataKey3::EmergencyLoan(loan_id))
+                .map(|loan| loan.amount - loan.repaid_amount)
+                .unwrap_or(0),
+            _ => 0,
+        };
+
+        MemberNetPosition {
+            contributed,
+            received,
+            penalties,
+            bonuses,
+            outstanding_loans,
+            net: received + bonuses - contributed - penalties,
+        }
+    }
+
     /// Returns `(amount_contributed_so_far, amount_remaining)` for `member`
     /// in the current round.
     /// Returns the full MemberContributions map for the current round.
@@ -6957,6 +7281,11 @@ impl AhjoorContract {
         proposals.get(proposal_id)
     }
 
+    /// #1294: Off-chain discussion hash attached to a proposal, if any.
+    pub fn get_proposal_discussion_hash(env: Env, proposal_id: u32) -> Option<BytesN<32>> {
+        Self::get_proposal(env, proposal_id).and_then(|p| p.discussion_hash)
+    }
+
     pub fn get_proposal_counter(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -7041,6 +7370,11 @@ impl AhjoorContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    /// Get the admin commission in basis points (0 = none).
+    pub fn get_admin_commission_bps(env: Env) -> u32 {
+        admin_commission::get_bps(&env)
+    }
+
     /// Get the current protocol fee in basis points.
     pub fn get_fee_bps(env: Env) -> u32 {
         env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0)
@@ -7060,6 +7394,22 @@ impl AhjoorContract {
             Some(r) => env.storage().instance().set(&DataKey2::FeeRecipient, &r),
             None => env.storage().instance().remove(&DataKey2::FeeRecipient),
         }
+    }
+
+    /// Admin: set (or clear) the `ahjoor-treasury` contract that protocol fees
+    /// are routed to. When set it takes precedence over `fee_recipient`.
+    pub fn set_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        match treasury {
+            Some(t) => env.storage().instance().set(&DataKey6::Treasury, &t),
+            None => env.storage().instance().remove(&DataKey6::Treasury),
+        }
+    }
+
+    /// Get the `ahjoor-treasury` address protocol fees are routed to, if set.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey6::Treasury)
     }
 
     /// Admin: set (or clear) the global `ahjoor-pause-registry`. While the
@@ -8104,6 +8454,7 @@ impl AhjoorContract {
         }
         bans::require_not_banned(&env, &invitee);
         charter::require_charter_acknowledged(&env, &invitee);
+        kyc::require_attested(&env, &invitee);
 
         // Remove from approved list
         let mut new_approved: Vec<Address> = Vec::new(&env);
@@ -8729,6 +9080,7 @@ impl AhjoorContract {
             status: ProposalStatus::Pending,
             execution_data: None,
             required_quorum,
+            discussion_hash: None,
         };
         proposals.set(proposal_id, proposal);
         env.storage()
@@ -8895,6 +9247,7 @@ impl AhjoorContract {
             panic_with_error!(&env, Error::MemberHasExited);
         }
         bans::require_not_banned(&env, &caller);
+        reputation::require_min_combined_score(&env, &caller);
 
         let mut waitlist: Vec<(Address, u64)> = env
             .storage()
@@ -9909,11 +10262,8 @@ impl AhjoorContract {
             }
         }
 
-        let insurance_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey2::InsuranceContributionBps)
-            .unwrap_or(0);
+        // #1291: priced by the member's credit score band.
+        let insurance_bps: u32 = insurance_pricing::member_rate_bps(&env, &member);
         let insurance_deduction = if insurance_bps > 0 {
             (amount * insurance_bps as i128) / 10_000
         } else {
@@ -10595,6 +10945,7 @@ impl AhjoorContract {
 
         // Check min credit score before allowing join
         Self::require_min_credit_score_internal(&env, &member);
+        reputation::require_min_combined_score(&env, &member);
 
         let mut member_tier_index: Map<Address, u32> = env
             .storage()
@@ -10843,6 +11194,37 @@ impl AhjoorContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Admin (#1292): minimum combined reputation-registry score (0..=10_000)
+    /// required to join. Checked on every join path while a registry is
+    /// configured; 0 (default) turns the check off.
+    pub fn set_min_combined_score(env: Env, admin: Address, min_score: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        reputation::set_min_combined_score(&env, min_score);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_min_combined_score(env: Env) -> u32 {
+        reputation::min_combined_score(&env)
+    }
+
+    /// Admin (#1292): whether joins are allowed or denied when the
+    /// reputation registry cannot be read. Defaults to `Deny`.
+    pub fn set_registry_failure_mode(env: Env, admin: Address, mode: RegistryFailureMode) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        reputation::set_failure_mode(&env, mode);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    pub fn get_registry_failure_mode(env: Env) -> RegistryFailureMode {
+        reputation::failure_mode(&env)
     }
 
     pub fn get_reputation_registry(env: Env) -> Option<Address> {
@@ -11468,6 +11850,9 @@ impl AhjoorContract {
         let now = env.ledger().timestamp();
         if now > proposal.deadline {
             panic_with_error!(&env, Error::VotingDeadlinePassed);
+        }
+        if proposal.status != ProposalStatus::Pending {
+            panic_with_error!(&env, Error::ProposalNotPending);
         }
 
         let mut votes: Map<u32, Map<Address, bool>> = env
@@ -13263,6 +13648,8 @@ impl AhjoorContract {
             randomize_payout_order: overrides.randomize_payout_order.unwrap_or(false),
             reserve_enabled,
             reserve_contribution_bps,
+            // Admin commission is not inherited from the source group.
+            admin_commission_bps: 0,
         };
 
         // ── Initialize the new group ─────────────────────────────────────────
@@ -13665,6 +14052,7 @@ impl AhjoorContract {
             proposer,
             voting_duration,
             Some(extra_seconds as i128),
+            None,
         )
     }
 
@@ -13692,6 +14080,7 @@ impl AhjoorContract {
             member,
             voting_duration,
             Some(round as i128),
+            None,
         )
     }
 
@@ -13985,9 +14374,12 @@ impl AhjoorContract {
 }
 
 mod test;
+mod test_admin_multisig;
 mod test_audit_trail;
 mod test_contrib_delegation;
 mod test_contribution_amount_governance;
+mod test_round_duration_governance;
+mod test_admin_commission;
 mod test_cosigner_guarantee;
 mod test_dissolution;
 mod test_emergency_loan;
@@ -13996,6 +14388,12 @@ mod test_group_freeze;
 mod test_group_split;
 mod test_new_features;
 mod test_no_confidence;
+#[cfg(test)]
+mod test_governance_controls;
+#[cfg(test)]
+mod test_proposal_cancel;
+#[cfg(test)]
+mod test_reputation_gate;
 mod test_proxy;
 mod test_quorum;
 #[cfg(test)]
@@ -14024,8 +14422,11 @@ mod test_clone_membership_cap;
 mod test_payout_holdback;
 mod test_max_cycles;
 mod test_ban_list;
+mod test_kyc_attestation;
 mod test_upcoming_payouts;
 mod test_member_payout_history;
+mod test_member_net_position;
 mod test_hardship_reduction;
 mod test_late_contributions;
+mod test_issue_1291_1294_1297;
 pub use events::*;
