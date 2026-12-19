@@ -836,6 +836,53 @@ pub struct SubscriptionPlan {
     pub max_seats: u32,
 }
 
+/// Pricing model of a subscription (#1158).
+///
+/// Subscriptions without a stored `PlanType` are `Fixed`: they charge
+/// `Subscription.amount` every interval. `Metered` charges
+/// `units * unit_price` at period end, capped at `cap_per_period`, where
+/// `units` is the usage the merchant reported during the period.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlanType {
+    Fixed,
+    Metered {
+        unit_price: i128,
+        cap_per_period: i128,
+    },
+}
+
+/// Current metered usage for a subscription period (#1158).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteredUsage {
+    pub subscription_id: u32,
+    /// Units reported by the merchant since the last charge.
+    pub units: u64,
+    pub unit_price: i128,
+    pub cap_per_period: i128,
+    /// Amount the next period-end charge would take: `min(units * unit_price, cap_per_period)`.
+    pub projected_charge: i128,
+}
+
+/// Errors for metered subscriptions (#1158).
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeteredError {
+    /// Subscription does not use metered pricing.
+    NotMeteredSubscription = 124,
+    /// Metered `unit_price` and `cap_per_period` must both be positive.
+    InvalidMeteredTerms = 125,
+    /// Reported usage units must be positive.
+    InvalidUsageUnits = 126,
+    /// Caller is not the subscription's merchant.
+    NotSubscriptionMerchant = 127,
+    /// Accumulated usage for the period would overflow `u64`.
+    UsageOverflow = 128,
+    /// Subscription is cancelled and no longer accepts usage.
+    SubscriptionCancelled = 129,
+}
+
 // ---------------------------------------------------------------------------
 // Split Bill types (#split-bill)
 // ---------------------------------------------------------------------------
@@ -1470,6 +1517,10 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
+    /// #1158: Persistent: pricing model of a metered subscription (absent = fixed)
+    SubscriptionPlanType(u32),
+    /// #1158: Persistent: usage units reported in the current period (absent = 0)
+    MeteredUsage(u32),
 }
 
 mod price_quotes;
@@ -7292,7 +7343,14 @@ impl AhjoorPaymentsContract {
         let trial_just_ended = sub.charges_count == 0 && sub.trial_ends_at > 0;
 
         let client = token::Client::new(&env, &sub.token);
-        let mut charge_amount = sub.amount;
+        let metered = Self::get_metered_terms(&env, subscription_id);
+        let mut charge_amount = match metered {
+            Some((unit_price, cap_per_period)) => {
+                let units = Self::get_usage_units(&env, subscription_id);
+                Self::metered_charge(units, unit_price, cap_per_period)
+            }
+            None => sub.amount,
+        };
         if sub.pending_prorated_credit > 0 {
             // Apply one-time credit on the first charge after plan change.
             if sub.pending_prorated_credit >= charge_amount {
@@ -7312,6 +7370,13 @@ impl AhjoorPaymentsContract {
         sub.last_charged_at = now;
         sub.charges_count += 1;
         sub.next_due_ledger = u64::from(env.ledger().sequence()) + Self::seconds_to_ledgers(sub.interval_seconds);
+
+        // Metered usage is consumed by this charge; the next period starts at zero.
+        if metered.is_some() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey4::MeteredUsage(subscription_id));
+        }
 
         // Flush seat removals that were queued during the previous period.
         if let Some(plan_id) = sub.plan_id {
@@ -14338,5 +14403,7 @@ pub use events::*;
 mod test_split_bill;
 #[cfg(test)]
 mod test_subscription_seats;
+#[cfg(test)]
+mod test_metered_subscription;
 #[cfg(test)]
 mod test_payment_request_tip_split;
