@@ -333,6 +333,46 @@ fn test_release_rejects_already_released_escrow() {
     assert!(result.is_err());
 }
 
+#[test]
+fn test_release_gives_rounding_dust_to_first_seller() {
+    let s = setup();
+    let buyer = Address::generate(&s.env);
+    let seller_a = Address::generate(&s.env);
+    let seller_b = Address::generate(&s.env);
+    let seller_c = Address::generate(&s.env);
+    let arbiter = Address::generate(&s.env);
+
+    s.token_a_admin.mint(&buyer, &100);
+    let assets = assets_vec(&s.env, &[(s.token_a.clone(), 100)]);
+    let sellers = sellers_vec(
+        &s.env,
+        &[
+            (seller_a.clone(), 3_333),
+            (seller_b.clone(), 3_333),
+            (seller_c.clone(), 3_334),
+        ],
+    );
+    let deadline = s.env.ledger().timestamp() + 10_000;
+
+    let escrow_id = s.client.create_multi_asset_escrow(
+        &buyer,
+        &seller_a,
+        &sellers,
+        &arbiter,
+        &assets,
+        &deadline,
+        &None,
+    );
+
+    s.client.release_multi_asset_escrow(&buyer, &escrow_id);
+
+    // Later sellers are rounded down; the first takes what is left over,
+    // even though it does not hold the largest share.
+    assert_eq!(s.token_a_client.balance(&seller_a), 34);
+    assert_eq!(s.token_a_client.balance(&seller_b), 33);
+    assert_eq!(s.token_a_client.balance(&seller_c), 33);
+}
+
 // ===========================================================================
 //  refund_multi_asset_escrow
 // ===========================================================================
