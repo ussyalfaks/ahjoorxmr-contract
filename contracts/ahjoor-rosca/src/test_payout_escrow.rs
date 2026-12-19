@@ -203,3 +203,41 @@ fn test_payout_escrow_target_rejects_contract_as_party() {
         .unwrap();
     assert_eq!(err, ExtError3::InvalidPayoutEscrowTarget.into());
 }
+
+#[test]
+fn test_escrow_target_takes_precedence_over_splits_even_on_fallback() {
+    let (env, client, _admin, token_addr, members) = setup_with_members(2);
+    let token_client = soroban_sdk::token::Client::new(&env, &token_addr);
+    let token_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_addr);
+
+    let member1 = members.get(0).unwrap();
+    let member2 = members.get(1).unwrap();
+    token_admin.mint(&member1, &1_000);
+    token_admin.mint(&member2, &1_000);
+
+    let wallet = Address::generate(&env);
+    let mut splits = Vec::new(&env);
+    splits.push_back((wallet.clone(), 10_000u32));
+    client.set_payout_splits(&0, &member2, &splits);
+
+    // No escrow contract is configured, so routing falls back to the member.
+    let deadline = env.ledger().timestamp() + 10_000;
+    client.set_payout_escrow_target(
+        &0,
+        &member2,
+        &Address::generate(&env),
+        &Address::generate(&env),
+        &deadline,
+    );
+
+    client.contribute(&member1, &token_addr, &100);
+    client.contribute(&member2, &token_addr, &100);
+    env.ledger().with_mut(|li| li.sequence_number += 1);
+    client.contribute(&member1, &token_addr, &100);
+    client.contribute(&member2, &token_addr, &100);
+
+    // The fallback pays the member in full; the splits are not applied.
+    assert_eq!(token_client.balance(&member2), 1_000);
+    assert_eq!(token_client.balance(&wallet), 0);
+    assert_eq!(client.get_payout_escrow_target(&member2), None);
+}
