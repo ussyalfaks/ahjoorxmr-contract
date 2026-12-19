@@ -5,6 +5,7 @@ use soroban_sdk::{
 
 use ahjoor_payments::{AhjoorPaymentsContract, AhjoorPaymentsContractClient, PaymentStatus};
 use ahjoor_refund::{AhjoorRefundContract, AhjoorRefundContractClient, RefundStatus};
+use ahjoor_treasury::{TreasuryContract, TreasuryContractClient};
 
 /// Shared test harness: deploys ahjoor-payments and ahjoor-refund side by
 /// side, wires the refund contract to the real payments contract, and funds
@@ -277,5 +278,63 @@ fn test_refund_against_pending_payment_is_rejected() {
     );
     assert!(result.is_err());
     assert_eq!(t.refund.get_refund_counter(), 0);
+    assert_eq!(t.balance(&t.refund.address), 0);
+}
+
+/// Runs a full request → approve → process cycle for `REFUND` against a
+/// completed payment with a 1% refund processing fee, returning the fee paid.
+fn process_refund_with_one_percent_fee(t: &TestEnvironment) -> i128 {
+    const PAYMENT: i128 = 1_000;
+    const REFUND: i128 = 400;
+    t.refund.update_refund_fee(&t.admin, &100u32);
+    let pid = t.create_completed_payment(PAYMENT);
+    let reason = String::from_str(&t.env, "item damaged");
+    let rid = t
+        .refund
+        .request_refund(&t.customer, &pid, &REFUND, &reason, &0u32);
+    t.refund.approve_refund(&t.admin, &rid);
+    t.refund.process_refund(&t.admin, &rid);
+    REFUND * 100 / 10_000
+}
+
+/// #1274: With a treasury set, the refund processing fee is routed into the
+/// real `ahjoor-treasury` contract (taking precedence over the fee recipient)
+/// and the customer receives the remainder.
+#[test]
+fn test_refund_processing_fee_routes_to_treasury_when_set() {
+    let t = TestEnvironment::setup(5_000);
+    let treasury_id = t.env.register(TreasuryContract, ());
+    TreasuryContractClient::new(&t.env, &treasury_id).initialize(&t.admin);
+
+    let fee_recipient = Address::generate(&t.env);
+    t.refund.set_fee_recipient(&t.admin, &Some(fee_recipient.clone()));
+    assert_eq!(t.refund.get_treasury(), None);
+    t.refund.set_treasury(&t.admin, &Some(treasury_id.clone()));
+    assert_eq!(t.refund.get_treasury(), Some(treasury_id.clone()));
+
+    let fee = process_refund_with_one_percent_fee(&t);
+
+    assert_eq!(fee, 4);
+    assert_eq!(t.balance(&treasury_id), fee);
+    assert_eq!(t.balance(&fee_recipient), 0);
+    // 5_000 funds - 1_000 payment - 400 refund escrow + (400 - fee) returned.
+    assert_eq!(t.balance(&t.customer), 5_000 - 1_000 - fee);
+    assert_eq!(t.balance(&t.refund.address), 0);
+}
+
+/// #1274: Clearing the treasury restores the previous behaviour: processing
+/// fees go to the fee recipient.
+#[test]
+fn test_refund_processing_fee_goes_to_fee_recipient_when_treasury_unset() {
+    let t = TestEnvironment::setup(5_000);
+    let fee_recipient = Address::generate(&t.env);
+    t.refund.set_fee_recipient(&t.admin, &Some(fee_recipient.clone()));
+    assert_eq!(t.refund.get_treasury(), None);
+
+    let fee = process_refund_with_one_percent_fee(&t);
+
+    assert_eq!(fee, 4);
+    assert_eq!(t.balance(&fee_recipient), fee);
+    assert_eq!(t.balance(&t.customer), 5_000 - 1_000 - fee);
     assert_eq!(t.balance(&t.refund.address), 0);
 }
