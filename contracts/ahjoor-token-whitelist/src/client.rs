@@ -3,6 +3,7 @@ use soroban_sdk::{contractclient, Address, BytesN, Env};
 use crate::AssetIdentity;
 use crate::ContractTokenEntry;
 use crate::Error;
+use crate::SacAssetFlags;
 use crate::TokenQuota;
 
 #[contractclient(name = "TokenWhitelistClient")]
@@ -14,6 +15,20 @@ pub trait TokenWhitelistInterface {
     /// #1185: Verified classic-asset identity of a SAC token, if it was
     /// listed with `add_sac_token`.
     fn get_asset_identity(env: Env, token: Address) -> Option<AssetIdentity>;
+
+    /// #1304: Issuer flags (clawback, auth-required, ...) recorded when a
+    /// SAC token was listed with `add_sac_token`.
+    fn get_sac_asset_flags(env: Env, token: Address) -> Option<SacAssetFlags>;
+
+    /// Combined check: whitelisted, not suspended, not deprecated, listing
+    /// review not expired, within quota and (if configured) a fresh oracle price.
+    fn is_token_usable(env: Env, token: Address) -> bool;
+
+    /// #1300: Read-only oracle staleness check.
+    fn is_price_stale(env: Env, token: Address) -> bool;
+
+    /// #1302: Whether the token's periodic listing review is overdue.
+    fn is_listing_expired(env: Env, token: Address) -> bool;
 
     /// Create-time check: rejects deprecated tokens. Consuming contracts
     /// should use this when opening new positions and keep using
