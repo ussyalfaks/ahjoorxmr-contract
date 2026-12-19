@@ -67,6 +67,7 @@ fn setup<'a>() -> Setup<'a> {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );
