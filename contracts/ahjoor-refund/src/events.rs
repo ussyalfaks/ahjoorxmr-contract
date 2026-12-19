@@ -1139,6 +1139,64 @@ pub fn emit_store_credit_redeemed(
     .publish(e);
 }
 
+/// Event: Expired store credit converted into a token refund from the merchant reserve (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConverted {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub amount: i128,
+    pub remaining_reserve: i128,
+}
+
+pub fn emit_store_credit_converted(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    amount: i128,
+    remaining_reserve: i128,
+) {
+    StoreCreditConverted {
+        refund_id,
+        merchant,
+        customer,
+        amount,
+        remaining_reserve,
+    }
+    .publish(e);
+}
+
+/// Event: Store-credit conversion deferred because the available reserve cannot cover it (#1278)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct StoreCreditConversionDeferred {
+    pub refund_id: u32,
+    pub merchant: Address,
+    pub customer: Address,
+    pub required: i128,
+    pub available_reserve: i128,
+}
+
+pub fn emit_store_credit_conversion_deferred(
+    e: &Env,
+    refund_id: u32,
+    merchant: Address,
+    customer: Address,
+    required: i128,
+    available_reserve: i128,
+) {
+    StoreCreditConversionDeferred {
+        refund_id,
+        merchant,
+        customer,
+        required,
+        available_reserve,
+    }
+    .publish(e);
+}
+
 // ─── Feature: Escalating Mediation Timeline ──────────────────────────────────
 
 #[contractevent]
@@ -1820,4 +1878,61 @@ pub fn emit_refund_swap_failed(
     reason: Symbol,
 ) {
     RefundSwapFailed { refund_id, token, preferred_token, amount, reason }.publish(e);
+}
+
+// --- #1284: Multisig approval for large refunds ---
+
+/// Event: Merchant set or replaced its refund multisig policy
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundMultisigPolicySet {
+    pub merchant: Address,
+    pub amount_threshold: i128,
+    pub threshold: u32,
+    pub approver_count: u32,
+}
+
+/// Event: Merchant removed its refund multisig policy
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundMultisigPolicyRemoved {
+    pub merchant: Address,
+}
+
+/// Event: An approver's approval was recorded for a pending large refund
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct RefundApprovalRecorded {
+    pub refund_id: u32,
+    pub approver: Address,
+    pub approvals: u32,
+}
+
+pub fn emit_refund_multisig_policy_set(
+    e: &Env,
+    merchant: Address,
+    amount_threshold: i128,
+    threshold: u32,
+    approver_count: u32,
+) {
+    RefundMultisigPolicySet {
+        merchant,
+        amount_threshold,
+        threshold,
+        approver_count,
+    }
+    .publish(e);
+}
+
+pub fn emit_refund_multisig_policy_removed(e: &Env, merchant: Address) {
+    RefundMultisigPolicyRemoved { merchant }.publish(e);
+}
+
+pub fn emit_refund_approval_recorded(e: &Env, refund_id: u32, approver: Address, approvals: u32) {
+    RefundApprovalRecorded {
+        refund_id,
+        approver,
+        approvals,
+    }
+    .publish(e);
 }
