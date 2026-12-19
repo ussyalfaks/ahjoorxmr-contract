@@ -391,3 +391,20 @@ fn test_get_score_weights_unchanged_after_rejected_update() {
     assert_eq!(client.get_score_weights().on_time_weight, 5);
     assert_eq!(client.get_score_weights().completion_weight, 20);
 }
+
+// ─── #1329: fund_goal_reward_pool ──────────────────────────────────────────
+
+#[test]
+fn test_fund_goal_reward_pool_accumulates_contributions() {
+    let (env, client, admin, token_addr, _members) = setup_with_members(3, false, 0);
+    let token_client = soroban_sdk::token::Client::new(&env, &token_addr);
+    TokenAdminClient::new(&env, &token_addr).mint(&admin, &500);
+    assert_eq!(client.get_goal_reward_pool(), 0);
+
+    client.fund_goal_reward_pool(&admin, &200);
+    client.fund_goal_reward_pool(&admin, &300);
+
+    assert_eq!(client.get_goal_reward_pool(), 500);
+    assert_eq!(token_client.balance(&admin), 0);
+    assert_eq!(token_client.balance(&client.address), 500);
+}
