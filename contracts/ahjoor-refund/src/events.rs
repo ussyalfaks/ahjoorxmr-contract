@@ -1665,6 +1665,31 @@ pub fn emit_delegate_limit_set(
     .publish(e);
 }
 
+// --- #1283: Per-delegate rolling daily approval cap ---
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct DelegateDailyCapSet {
+    pub merchant: Address,
+    pub delegate: Address,
+    /// None = the daily cap was cleared.
+    pub daily_cap: Option<i128>,
+}
+
+pub fn emit_delegate_daily_cap_set(
+    e: &Env,
+    merchant: Address,
+    delegate: Address,
+    daily_cap: Option<i128>,
+) {
+    DelegateDailyCapSet {
+        merchant,
+        delegate,
+        daily_cap,
+    }
+    .publish(e);
+}
+
 // --- #1176: Approval revocation ---
 
 /// Event: merchant revoked an approval; the customer may appeal until `appeal_deadline`.

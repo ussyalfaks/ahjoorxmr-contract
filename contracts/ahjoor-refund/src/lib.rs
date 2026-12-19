@@ -1,7 +1,8 @@
 #![no_std]
 use ahjoor_token_whitelist::TokenWhitelistClient;
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address, Bytes,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    xdr::ToXdr, Address, Bytes,
     BytesN, Env, Map, String, Symbol, Vec,
 };
 
@@ -80,6 +81,7 @@ mod payment_contract {
         fn get_payment(env: Env, payment_id: u32) -> Payment;
         fn get_customer_payments(env: Env, customer: Address) -> Vec<u32>;
         fn get_invoice_hash(env: Env, payment_id: u32) -> Option<BytesN<32>>;
+        fn get_subscription_prorated_refund(env: Env, subscription_id: u32) -> (Address, i128);
     }
 }
 
@@ -226,6 +228,8 @@ pub enum DataKey {
     RefundFeeBps,
     /// Fee recipient address (Issue #160)
     FeeRecipient,
+    /// Optional `ahjoor-treasury` address; when set, refund processing fees go here (#1274)
+    Treasury,
     /// Index: (merchant, reason_code) → Vec<u32> of refund IDs (#157)
     ReasonCodeRefunds(Address, u32),
     /// Count of refunds per (merchant, reason_code) (#157)
@@ -458,6 +462,18 @@ pub enum DataKey3 {
     /// #1278: Per-voucher opt-in keyed by (merchant, customer).
     StoreCreditConversionOptIn(Address, Address),
 }
+
+/// #1283: Typed errors returned by the refund contract.
+/// Code 4009 sits in the refund range (4000–4099) of the `ahjoor-errors` registry.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefundError {
+    /// A delegate's approvals in the rolling 24h window would exceed its daily cap.
+    DelegateDailyCapExceeded = 4009,
+}
+
+/// #1283: Length of the rolling window over which a delegate's daily cap applies.
+const DELEGATE_DAILY_WINDOW_SECONDS: u64 = 86_400;
 
 /// #1170: Record of what a processed refund actually paid the customer.
 #[contracttype]
@@ -889,6 +905,42 @@ impl AhjoorRefundContract {
         reason: String,
         reason_code: u32,
     ) -> u32 {
+        Self::request_refund_internal(
+            env, customer, payment_id, amount, reason, reason_code, None, None, None,
+        )
+    }
+
+    /// #1281: Like `request_refund`, but the amount is the unused, prorated part of
+    /// a cancelled subscription's last paid period, computed by the payments
+    /// contract from the recorded cancellation time. Only the subscriber may
+    /// request it. `payment_id` is the refund target, validated as in `request_refund`.
+    pub fn request_prorated_refund(
+        env: Env,
+        customer: Address,
+        payment_id: u32,
+        subscription_id: u32,
+        reason: String,
+        reason_code: u32,
+    ) -> u32 {
+        customer.require_auth();
+
+        let payment_contract_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PaymentContractAddress)
+            .expect("Payment contract not configured");
+        let payment_client =
+            payment_contract::PaymentContractClient::new(&env, &payment_contract_addr);
+        let (subscriber, amount) =
+            payment_client.get_subscription_prorated_refund(&subscription_id);
+
+        if subscriber != customer {
+            panic!("Only the subscriber can request a prorated refund");
+        }
+        if amount <= 0 {
+            panic!("No unused subscription period to refund");
+        }
+
         Self::request_refund_internal(
             env, customer, payment_id, amount, reason, reason_code, None, None, None,
         )
@@ -1540,6 +1592,7 @@ impl AhjoorRefundContract {
 
         if is_delegate {
             Self::enforce_delegate_cap(&env, &refund.merchant, &admin, refund.amount);
+            Self::consume_delegate_daily_allowance(&env, &refund.merchant, &admin, refund.amount);
         }
 
         if refund.status != RefundStatus::Requested
@@ -1964,6 +2017,7 @@ impl AhjoorRefundContract {
 
         if is_delegate {
             Self::enforce_delegate_cap(&env, &refund.merchant, &admin, refund.amount);
+            Self::consume_delegate_daily_allowance(&env, &refund.merchant, &admin, refund.amount);
         }
 
         if refund.status != RefundStatus::Requested
@@ -2444,11 +2498,7 @@ impl AhjoorRefundContract {
 
         // Transfer fee to fee recipient if configured
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(&env, refund_id, fee_amount);
             }
@@ -2705,6 +2755,12 @@ impl AhjoorRefundContract {
         env.storage()
             .persistent()
             .remove(&DataKey3::DelegateApproveCap(merchant.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey3::DelegateDailyApprovals(merchant.clone(), delegate.clone()));
 
         env.storage().persistent().set(&key, &new_delegates);
         env.storage().persistent().extend_ttl(
@@ -2745,6 +2801,61 @@ impl AhjoorRefundContract {
             });
         }
         out
+    }
+
+    /// #1283: Set or clear (`None`) a delegate's rolling 24-hour approval cap.
+    /// The cap bounds the total amount the delegate may approve in any 24h window,
+    /// on top of the per-approval cap from #1174. Only the merchant can call this.
+    pub fn set_delegate_daily_cap(
+        env: Env,
+        merchant: Address,
+        delegate: Address,
+        daily_cap: Option<i128>,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if let Some(cap) = daily_cap {
+            if cap <= 0 {
+                panic!("Delegate daily cap must be positive");
+            }
+        }
+        if !Self::is_merchant_delegate(&env, &merchant, &delegate) {
+            panic!("Address is not a delegate");
+        }
+
+        let key = DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone());
+        if let Some(cap) = daily_cap {
+            env.storage().persistent().set(&key, &cap);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+
+        events::emit_delegate_daily_cap_set(&env, merchant, delegate, daily_cap);
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1283: Remaining amount `delegate` may still approve for `merchant` in the
+    /// rolling 24-hour window. `None` means the delegate has no daily cap.
+    pub fn get_delegate_daily_allowance(
+        env: Env,
+        merchant: Address,
+        delegate: Address,
+    ) -> Option<i128> {
+        let cap: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()))?;
+        let spent = Self::delegate_daily_spent(&env, &merchant, &delegate);
+        Some(cap.saturating_sub(spent).max(0))
     }
 
     // -------------------------------------------------------------------------
@@ -4011,6 +4122,32 @@ impl AhjoorRefundContract {
             panic!("Appeal window has expired");
         }
 
+        // #1282: Collect the appeal fee up front. It is refunded by
+        // `resolve_appeal` if the appeal succeeds, otherwise forfeited.
+        if let Some((fee_token, fee_amount)) = env
+            .storage()
+            .instance()
+            .get::<DataKey3, (Address, i128)>(&DataKey3::AppealFee)
+        {
+            if fee_amount > 0 {
+                token::Client::new(&env, &fee_token).transfer(
+                    &customer,
+                    &env.current_contract_address(),
+                    &fee_amount,
+                );
+                env.storage().persistent().set(
+                    &DataKey3::AppealFeePaid(refund_id),
+                    &(fee_token.clone(), fee_amount),
+                );
+                env.storage().persistent().extend_ttl(
+                    &DataKey3::AppealFeePaid(refund_id),
+                    PERSISTENT_LIFETIME_THRESHOLD,
+                    PERSISTENT_BUMP_AMOUNT,
+                );
+                events::emit_appeal_fee_collected(&env, refund_id, fee_token, fee_amount);
+            }
+        }
+
         refund.status = RefundStatus::UnderAppeal;
 
         env.storage()
@@ -4085,11 +4222,7 @@ impl AhjoorRefundContract {
             }
 
             if fee_amount > 0 {
-                if let Some(fee_recipient) = env
-                    .storage()
-                    .instance()
-                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
-                {
+                if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     events::emit_refund_fee_collected(&env, refund_id, fee_amount);
                 }
@@ -4157,6 +4290,38 @@ impl AhjoorRefundContract {
             }
         }
 
+        // #1282: Appeal fee is refunded to the customer if the appeal succeeded,
+        // otherwise forfeited to the fee recipient (treasury).
+        if let Some((fee_token, fee_amount)) = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, (Address, i128)>(&DataKey3::AppealFeePaid(refund_id))
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey3::AppealFeePaid(refund_id));
+
+            let fee_client = token::Client::new(&env, &fee_token);
+            let recipient = if approve {
+                Some(refund.customer.clone())
+            } else {
+                env.storage()
+                    .instance()
+                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
+            };
+
+            if let Some(recipient) = recipient {
+                fee_client.transfer(&env.current_contract_address(), &recipient, &fee_amount);
+                events::emit_appeal_fee_settled(
+                    &env,
+                    refund_id,
+                    fee_token,
+                    fee_amount,
+                    approve,
+                );
+            }
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::Refund(refund_id), &refund);
@@ -4179,6 +4344,30 @@ impl AhjoorRefundContract {
             .instance()
             .get(&DataKey::AppealWindow)
             .expect("Appeal window not configured")
+    }
+
+    /// #1282: Admin sets the fee (in `fee_token`) a customer pays to appeal.
+    /// Refunded if the appeal succeeds, forfeited to the fee recipient otherwise.
+    /// `amount = 0` disables the fee. Requires a fee recipient when enabled.
+    pub fn set_appeal_fee(env: Env, admin: Address, fee_token: Address, amount: i128) {
+        Self::require_admin(&env, &admin);
+        if amount < 0 {
+            panic!("Appeal fee cannot be negative");
+        }
+        if amount > 0 && !env.storage().instance().has(&DataKey::FeeRecipient) {
+            panic!("Fee recipient must be set before enabling appeal fee");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::AppealFee, &(fee_token, amount));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// #1282: Get the configured appeal fee as `(token, amount)`, if any.
+    pub fn get_appeal_fee(env: Env) -> Option<(Address, i128)> {
+        env.storage().instance().get(&DataKey3::AppealFee)
     }
 
     // -------------------------------------------------------------------------
@@ -4406,6 +4595,22 @@ impl AhjoorRefundContract {
         match recipient {
             Some(r) => env.storage().instance().set(&DataKey::FeeRecipient, &r),
             None => env.storage().instance().remove(&DataKey::FeeRecipient),
+        }
+    }
+
+    /// Get the optional treasury address that receives refund processing fees.
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Treasury)
+    }
+
+    /// #1274: Admin: set (or clear) the `ahjoor-treasury` address. When set, refund
+    /// processing fees are sent to it instead of the fee recipient; when unset,
+    /// fees go to the fee recipient as before.
+    pub fn set_treasury(env: Env, admin: Address, treasury: Option<Address>) {
+        Self::require_admin(&env, &admin);
+        match treasury {
+            Some(t) => env.storage().instance().set(&DataKey::Treasury, &t),
+            None => env.storage().instance().remove(&DataKey::Treasury),
         }
     }
 
@@ -5071,6 +5276,19 @@ impl AhjoorRefundContract {
         events::emit_refund_line_items_recorded(env, refund_id, payment_id, indices.clone());
     }
 
+    /// #1274: Destination for refund processing fees: the treasury when set,
+    /// otherwise the fee recipient (if any).
+    fn processing_fee_destination(env: &Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Treasury)
+            .or_else(|| {
+                env.storage()
+                    .instance()
+                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
+            })
+    }
+
     fn refund_recipient(refund: &Refund) -> Address {
         refund.destination.clone().unwrap_or(refund.customer.clone())
     }
@@ -5283,6 +5501,73 @@ impl AhjoorRefundContract {
                 panic!("Refund amount exceeds delegate approval cap");
             }
         }
+    }
+
+    /// #1283: Approvals by `delegate` for `merchant` still inside the rolling window.
+    /// An approval at time `t` counts until `t + DELEGATE_DAILY_WINDOW_SECONDS`.
+    fn delegate_daily_approvals_in_window(
+        env: &Env,
+        merchant: &Address,
+        delegate: &Address,
+    ) -> Vec<(u64, i128)> {
+        let now = env.ledger().timestamp();
+        let approvals: Vec<(u64, i128)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyApprovals(
+                merchant.clone(),
+                delegate.clone(),
+            ))
+            .unwrap_or(Vec::new(env));
+        let mut kept = Vec::new(env);
+        for (at, amount) in approvals.iter() {
+            if at.saturating_add(DELEGATE_DAILY_WINDOW_SECONDS) > now {
+                kept.push_back((at, amount));
+            }
+        }
+        kept
+    }
+
+    /// #1283: Total `delegate` has approved for `merchant` in the rolling window.
+    fn delegate_daily_spent(env: &Env, merchant: &Address, delegate: &Address) -> i128 {
+        let mut spent: i128 = 0;
+        for (_, amount) in Self::delegate_daily_approvals_in_window(env, merchant, delegate).iter()
+        {
+            spent = spent.saturating_add(amount);
+        }
+        spent
+    }
+
+    /// #1283: Panic with `RefundError::DelegateDailyCapExceeded` if approving `amount`
+    /// would take `delegate` past its rolling daily cap; otherwise record the approval.
+    /// Approvals are recorded even when the delegate has no cap, so a cap set later
+    /// still counts approvals made earlier in the window.
+    fn consume_delegate_daily_allowance(
+        env: &Env,
+        merchant: &Address,
+        delegate: &Address,
+        amount: i128,
+    ) {
+        let mut approvals = Self::delegate_daily_approvals_in_window(env, merchant, delegate);
+        let cap: Option<i128> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::DelegateDailyCap(merchant.clone(), delegate.clone()));
+        if let Some(cap) = cap {
+            let spent = Self::delegate_daily_spent(env, merchant, delegate);
+            if spent.saturating_add(amount) > cap {
+                panic_with_error!(env, RefundError::DelegateDailyCapExceeded);
+            }
+        }
+
+        approvals.push_back((env.ledger().timestamp(), amount));
+        let key = DataKey3::DelegateDailyApprovals(merchant.clone(), delegate.clone());
+        env.storage().persistent().set(&key, &approvals);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
     }
 
     fn save_refund(env: &Env, refund: &Refund) {
@@ -5625,11 +5910,7 @@ impl AhjoorRefundContract {
         );
 
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(env, refund_id, fee_amount);
             }
@@ -6898,11 +7179,7 @@ impl AhjoorRefundContract {
                 );
             }
             if fee_amount > 0 {
-                if let Some(fee_recipient) = env
-                    .storage()
-                    .instance()
-                    .get::<DataKey, Address>(&DataKey::FeeRecipient)
-                {
+                if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     events::emit_refund_fee_collected(&env, refund_id, fee_amount);
                 }
@@ -7019,11 +7296,7 @@ impl AhjoorRefundContract {
             );
         }
         if fee_amount > 0 {
-            if let Some(fee_recipient) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::FeeRecipient)
-            {
+            if let Some(fee_recipient) = Self::processing_fee_destination(&env) {
                 client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                 events::emit_refund_fee_collected(&env, refund_id, fee_amount);
             }
@@ -9067,6 +9340,12 @@ mod test_delegates;
 mod test_appeal;
 
 #[cfg(test)]
+mod test_appeal_fee;
+
+#[cfg(test)]
+mod test_prorated_refund;
+
+#[cfg(test)]
 mod test_restocking_fee;
 
 #[cfg(test)]
@@ -9089,6 +9368,9 @@ mod test_refund_multisig;
 
 #[cfg(test)]
 mod test_delegate_caps;
+
+#[cfg(test)]
+mod test_delegate_daily_caps;
 
 #[cfg(test)]
 mod test_revoke_approval;
