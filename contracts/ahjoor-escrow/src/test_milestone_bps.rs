@@ -39,16 +39,22 @@ fn three_milestones(env: &Env) -> Vec<MilestoneInput> {
         name: milestone_str(env, "Design"),
         release_bps: 3_000,
         description_hash: hash(env, 0x01),
+        deadline: None,
+        late_penalty_bps: 0,
     });
     v.push_back(MilestoneInput {
         name: milestone_str(env, "Build"),
         release_bps: 5_000,
         description_hash: hash(env, 0x02),
+        deadline: None,
+        late_penalty_bps: 0,
     });
     v.push_back(MilestoneInput {
         name: milestone_str(env, "Launch"),
         release_bps: 2_000,
         description_hash: hash(env, 0x03),
+        deadline: None,
+        late_penalty_bps: 0,
     });
     v
 }
@@ -106,6 +112,8 @@ fn test_bps_sum_mismatch_panics() {
         name: milestone_str(&env, "A"),
         release_bps: 9_000,
         description_hash: hash(&env, 0x01),
+        deadline: None,
+        late_penalty_bps: 0,
     });
     let deadline = env.ledger().timestamp() + 10_000;
     client.create_bps_milestone_escrow(
@@ -310,4 +318,150 @@ fn test_rejected_milestone_does_not_block_other_milestones() {
     assert_eq!(states.get(0).unwrap().status, MilestoneStateStatus::Rejected);
     assert_eq!(states.get(1).unwrap().status, MilestoneStateStatus::Approved);
     assert_eq!(states.get(2).unwrap().status, MilestoneStateStatus::Pending);
+}
+
+// ── #1252: per-milestone deadlines with late-submission penalties ─────────────
+
+/// Two milestones of 50% each over the escrow amount. The first carries the
+/// optional `deadline` and `late_penalty_bps`; the second has no deadline.
+fn two_milestones_with_deadline(
+    env: &Env,
+    deadline: Option<u64>,
+    late_penalty_bps: u32,
+) -> Vec<MilestoneInput> {
+    let mut v = Vec::new(env);
+    v.push_back(MilestoneInput {
+        name: milestone_str(env, "First"),
+        release_bps: 5_000,
+        description_hash: hash(env, 0x01),
+        deadline,
+        late_penalty_bps,
+    });
+    v.push_back(MilestoneInput {
+        name: milestone_str(env, "Second"),
+        release_bps: 5_000,
+        description_hash: hash(env, 0x02),
+        deadline: None,
+        late_penalty_bps: 0,
+    });
+    v
+}
+
+#[test]
+fn test_milestone_submitted_on_time_pays_full_share() {
+    let (env, client, admin) = setup_env();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let (token, ta, _) = dummy_token(&env, &client, &admin);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+
+    ta.mint(&buyer, &10_000);
+    let tc = TokenClient::new(&env, &token);
+    tc.approve(&buyer, &client.address, &10_000, &(env.ledger().sequence() + 10_000));
+
+    let milestones = two_milestones_with_deadline(&env, Some(2_000), 1_000);
+    let eid = client.create_bps_milestone_escrow(
+        &buyer, &seller, &arbiter, &10_000i128, &token, &100_000u64, &milestones,
+    );
+
+    env.ledger().with_mut(|li| li.timestamp = 1_500);
+    client.submit_milestone(&seller, &eid, &0u32, &hash(&env, 0xAA));
+    assert!(!client.get_bps_milestones(&eid).get(0).unwrap().submitted_late);
+
+    let seller_before = tc.balance(&seller);
+    client.approve_proportional_milestone(&buyer, &eid, &0u32);
+
+    // On time: full 5_000 bps share, nothing refunded to the buyer.
+    assert_eq!(tc.balance(&seller) - seller_before, 5_000);
+    assert_eq!(tc.balance(&buyer), 0);
+}
+
+#[test]
+fn test_milestone_submitted_late_applies_penalty_to_payout() {
+    let (env, client, admin) = setup_env();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let (token, ta, _) = dummy_token(&env, &client, &admin);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+
+    ta.mint(&buyer, &10_000);
+    let tc = TokenClient::new(&env, &token);
+    tc.approve(&buyer, &client.address, &10_000, &(env.ledger().sequence() + 10_000));
+
+    // 10% (1_000 bps) late penalty on the first milestone.
+    let milestones = two_milestones_with_deadline(&env, Some(2_000), 1_000);
+    let eid = client.create_bps_milestone_escrow(
+        &buyer, &seller, &arbiter, &10_000i128, &token, &100_000u64, &milestones,
+    );
+
+    env.ledger().with_mut(|li| li.timestamp = 2_500);
+    client.submit_milestone(&seller, &eid, &0u32, &hash(&env, 0xAA));
+    assert!(client.get_bps_milestones(&eid).get(0).unwrap().submitted_late);
+
+    let seller_before = tc.balance(&seller);
+    client.approve_proportional_milestone(&buyer, &eid, &0u32);
+
+    // Gross share 5_000; 10% penalty = 500 refunded to buyer, 4_500 paid to seller.
+    assert_eq!(tc.balance(&seller) - seller_before, 4_500);
+    assert_eq!(tc.balance(&buyer), 500);
+    assert_eq!(
+        client.get_bps_milestones(&eid).get(0).unwrap().status,
+        MilestoneStateStatus::Approved
+    );
+}
+
+#[test]
+fn test_milestone_without_deadline_is_never_penalised() {
+    let (env, client, admin) = setup_env();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let (token, ta, _) = dummy_token(&env, &client, &admin);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+
+    ta.mint(&buyer, &10_000);
+    let tc = TokenClient::new(&env, &token);
+    tc.approve(&buyer, &client.address, &10_000, &(env.ledger().sequence() + 10_000));
+
+    // No deadline: the penalty bps is ignored however late the submission is.
+    let milestones = two_milestones_with_deadline(&env, None, 1_000);
+    let eid = client.create_bps_milestone_escrow(
+        &buyer, &seller, &arbiter, &10_000i128, &token, &100_000u64, &milestones,
+    );
+
+    env.ledger().with_mut(|li| li.timestamp = 50_000);
+    client.submit_milestone(&seller, &eid, &0u32, &hash(&env, 0xAA));
+    assert!(!client.get_bps_milestones(&eid).get(0).unwrap().submitted_late);
+
+    let seller_before = tc.balance(&seller);
+    client.approve_proportional_milestone(&buyer, &eid, &0u32);
+
+    assert_eq!(tc.balance(&seller) - seller_before, 5_000);
+    assert_eq!(tc.balance(&buyer), 0);
+}
+
+#[test]
+#[should_panic]
+fn test_milestone_deadline_in_past_panics() {
+    let (env, client, admin) = setup_env();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let (token, ta, _) = dummy_token(&env, &client, &admin);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+
+    ta.mint(&buyer, &10_000);
+    TokenClient::new(&env, &token).approve(
+        &buyer,
+        &client.address,
+        &10_000,
+        &(env.ledger().sequence() + 10_000),
+    );
+
+    let milestones = two_milestones_with_deadline(&env, Some(500), 1_000);
+    client.create_bps_milestone_escrow(
+        &buyer, &seller, &arbiter, &10_000i128, &token, &100_000u64, &milestones,
+    );
 }
