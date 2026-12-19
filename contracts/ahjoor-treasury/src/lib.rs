@@ -4,8 +4,10 @@
 //! Every Ahjoor contract can point its fee recipient at this contract, so
 //! fees from all of them land in one balance instead of accruing separately.
 //! The admin configures a distribution (recipients + basis points summing to
-//! 10 000) and anyone can call `distribute(token)` to pay out the treasury's
-//! full balance of `token` according to it.
+//! 10 000) and anyone can call `distribute(token, caller)` to pay out the
+//! treasury's full balance of `token` according to it. Distribution changes
+//! are timelocked: `set_distribution` proposes the new shares and they take
+//! effect only after the configured delay.
 //!
 //! Rounding: each share is `balance * bps / 10_000` (floored); the dust left
 //! over goes to the last recipient so the treasury is fully drained.
@@ -18,9 +20,19 @@ use soroban_sdk::{
 pub const BPS_DENOMINATOR: u32 = 10_000;
 /// Upper bound on recipients so `distribute` has a bounded cost.
 pub const MAX_RECIPIENTS: u32 = 20;
+/// Upper bound on the keeper reward (5%).
+pub const MAX_KEEPER_REWARD_BPS: u32 = 500;
+/// Keeper reward is disabled unless the admin opts in.
+pub const DEFAULT_KEEPER_REWARD_BPS: u32 = 0;
+/// Default distribution timelock delay (~24h at 5s ledgers).
+pub const DEFAULT_DISTRIBUTION_DELAY_LEDGERS: u32 = 17_280;
+/// Hard cap on a single distribution history page.
+pub const MAX_HISTORY_LIMIT: u32 = 100;
 
 const INSTANCE_TTL_THRESHOLD: u32 = 17_280 * 30;
 const INSTANCE_TTL_BUMP: u32 = 17_280 * 60;
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280 * 30;
+const PERSISTENT_TTL_BUMP: u32 = 17_280 * 60;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -43,6 +55,14 @@ pub enum TreasuryError {
     NothingToDistribute = 9,
     /// The treasury itself cannot be a recipient.
     TreasuryAsRecipient = 10,
+    /// No distribution change is currently pending.
+    NoPendingDistribution = 11,
+    /// The pending distribution change's timelock has not elapsed yet.
+    DistributionChangeNotReady = 12,
+    /// Keeper reward bps exceeds `MAX_KEEPER_REWARD_BPS`.
+    KeeperRewardBpsExceedsMaximum = 13,
+    /// Minimum distribution balance cannot be negative.
+    InvalidMinimumBalance = 14,
 }
 
 #[contracttype]
@@ -51,6 +71,23 @@ pub struct Share {
     pub recipient: Address,
     pub bps: u32,
 }
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingDistribution {
+    pub shares: Vec<Share>,
+    pub effective_ledger: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DistributionHistoryEntry {
+    pub token: Address,
+    pub total: i128,
+    pub ledger: u32,
+}
+
+pub type DistributionRecord = DistributionHistoryEntry;
 
 #[contracttype]
 #[derive(Clone)]
@@ -94,6 +131,16 @@ pub struct FeesDistributed {
     pub total: i128,
 }
 
+#[contractevent(topics = ["keeper_reward_paid"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeeperRewardPaid {
+    #[topic]
+    pub token: Address,
+    #[topic]
+    pub keeper: Address,
+    pub amount: i128,
+}
+
 #[contractevent(topics = ["fee_payout"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FeePayout {
@@ -117,8 +164,36 @@ impl TreasuryContract {
         Self::bump(&env);
     }
 
-    /// Replaces the distribution. Shares must be non-empty, distinct,
-    /// non-zero and sum to exactly 10 000 bps.
+    /// Admin-configurable timelock delay (in ledgers) before a proposed
+    /// distribution change takes effect.
+    pub fn set_distribution_delay_ledgers(env: Env, admin: Address, delay_ledgers: u32) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::DistributionDelayLedgers, &delay_ledgers);
+        Self::bump(&env);
+    }
+
+    pub fn get_distribution_delay_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::DistributionDelayLedgers)
+            .unwrap_or(DEFAULT_DISTRIBUTION_DELAY_LEDGERS)
+    }
+
+    /// Alias for `set_distribution_delay_ledgers`.
+    pub fn set_distribution_delay(env: Env, admin: Address, delay_ledgers: u32) {
+        Self::set_distribution_delay_ledgers(env, admin, delay_ledgers);
+    }
+
+    /// Alias for `get_distribution_delay_ledgers`.
+    pub fn get_distribution_delay(env: Env) -> u32 {
+        Self::get_distribution_delay_ledgers(env)
+    }
+
+    /// Proposes a new distribution. Shares must be non-empty, distinct,
+    /// non-zero and sum to exactly 10 000 bps. The change does not take
+    /// effect until `execute_distribution_change` after the configured delay.
     pub fn set_distribution(env: Env, admin: Address, shares: Vec<Share>) {
         Self::require_admin(&env, &admin);
         Self::validate_shares(&env, &shares);
@@ -126,7 +201,22 @@ impl TreasuryContract {
             .instance()
             .set(&DataKey::Distribution, &shares);
         Self::bump(&env);
-        DistributionSet { admin, shares }.publish(&env);
+        let admin = Self::get_admin(env.clone());
+        DistributionSet {
+            admin,
+            shares: pending.shares,
+        }
+        .publish(&env);
+    }
+
+    /// Alias for `execute_distribution_change`.
+    pub fn apply_distribution_change(env: Env) {
+        Self::execute_distribution_change(env);
+    }
+
+    /// Alias for `execute_distribution_change`.
+    pub fn execute_distribution(env: Env) {
+        Self::execute_distribution_change(env);
     }
 
     pub fn get_distribution(env: Env) -> Vec<Share> {
@@ -187,17 +277,34 @@ impl TreasuryContract {
         let this = env.current_contract_address();
         let client = token::Client::new(&env, &token);
         let total = client.balance(&this);
+
+        if total < Self::get_min_distribution_balance(env.clone()) {
+            return 0;
+        }
         if total <= 0 {
             panic_with_error!(&env, TreasuryError::NothingToDistribute);
         }
+
+        let keeper_reward_bps = Self::get_keeper_reward_bps(env.clone());
+        let keeper_reward = total * keeper_reward_bps as i128 / BPS_DENOMINATOR as i128;
+        if keeper_reward > 0 {
+            client.transfer(&this, &caller, &keeper_reward);
+            KeeperRewardPaid {
+                token: token.clone(),
+                keeper: caller,
+                amount: keeper_reward,
+            }
+            .publish(&env);
+        }
+        let distributable = total - keeper_reward;
 
         let last = shares.len() - 1;
         let mut paid: i128 = 0;
         for (i, share) in shares.iter().enumerate() {
             let amount = if i as u32 == last {
-                total - paid
+                distributable - paid
             } else {
-                total * share.bps as i128 / BPS_DENOMINATOR as i128
+                distributable * share.bps as i128 / BPS_DENOMINATOR as i128
             };
             if amount > 0 {
                 client.transfer(&this, &share.recipient, &amount);
@@ -211,12 +318,47 @@ impl TreasuryContract {
             paid += amount;
         }
 
+        Self::record_distribution(&env, &token, total);
         Self::bump(&env);
         FeesDistributed { token, total }.publish(&env);
         total
     }
 
-    /// Preview of what `distribute(token)` would pay each recipient now.
+    /// Paginated view of past distributions for `token`, oldest first.
+    pub fn get_distribution_history(
+        env: Env,
+        token: Address,
+        start: u32,
+        limit: u32,
+    ) -> Vec<DistributionHistoryEntry> {
+        let history: Vec<DistributionHistoryEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DistributionHistory(token))
+            .unwrap_or_else(|| Vec::new(&env));
+        let len = history.len();
+        let mut out = Vec::new(&env);
+        if start >= len || limit == 0 {
+            return out;
+        }
+        let effective_limit = if limit > MAX_HISTORY_LIMIT {
+            MAX_HISTORY_LIMIT
+        } else {
+            limit
+        };
+        let end = start.saturating_add(effective_limit).min(len);
+        let mut i = start;
+        while i < end {
+            if let Some(entry) = history.get(i) {
+                out.push_back(entry);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Preview of what `distribute(token, caller)` would pay each recipient
+    /// now, excluding any keeper reward.
     pub fn preview_distribution(env: Env, token: Address) -> Vec<(Address, i128)> {
         let shares = Self::get_effective_distribution(env.clone(), token.clone());
         let mut out = Vec::new(&env);
@@ -311,6 +453,24 @@ impl TreasuryContract {
         if total != BPS_DENOMINATOR {
             panic_with_error!(env, TreasuryError::InvalidBpsTotal);
         }
+    }
+
+    fn record_distribution(env: &Env, token: &Address, total: i128) {
+        let key = DataKey::DistributionHistory(token.clone());
+        let mut history: Vec<DistributionHistoryEntry> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        history.push_back(DistributionHistoryEntry {
+            token: token.clone(),
+            total,
+            ledger: env.ledger().sequence(),
+        });
+        env.storage().persistent().set(&key, &history);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
     }
 
     fn bump(env: &Env) {
