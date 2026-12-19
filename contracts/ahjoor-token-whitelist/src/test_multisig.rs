@@ -295,6 +295,22 @@ fn test_executing_assign_undefined_tier_reverts() {
     s.client.approve_whitelist_change(&s.s2, &id);
 }
 
+#[test]
+fn test_unanimous_threshold_executes_only_on_last_approval() {
+    let s = base();
+    s.client.init_multisig(&s.admin, &signers(&s), &3);
+    let token = Address::generate(&s.env);
+    let id = s.client.propose_whitelist_change(&s.s1, &MultisigAction::AddToken(token.clone()));
+
+    s.client.approve_whitelist_change(&s.s2, &id);
+    assert!(!s.client.is_whitelisted(&token));
+    assert!(!s.client.get_multisig_proposal(&id).unwrap().executed);
+
+    s.client.approve_whitelist_change(&s.s3, &id);
+    assert!(s.client.is_whitelisted(&token));
+    assert!(s.client.get_multisig_proposal(&id).unwrap().executed);
+}
+
 // ---------- guardian stays suspend-only ----------
 
 #[test]
