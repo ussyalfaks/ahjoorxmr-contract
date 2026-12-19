@@ -1,4 +1,4 @@
-use crate::{errors::{Error, ExtError, ExtError2}, events, audit_trail, bans, charter, contribution_amount, cycle_limit, hardship, holdback, payout_escrow, payout_split, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
+use crate::{errors::{Error, ExtError, ExtError2}, admin_commission, events, audit_trail, bans, charter, contribution_amount, cycle_limit, hardship, holdback, payout_escrow, payout_split, streak, vesting, ContributionEntry, CycleSnapshotData, DataKey, DataKey2, DataKey3, DataKey4, DataKey5, MemberPayoutEntry, PersistentKey, PayoutRecord, SlotBid, types::{InsuranceClaim, InsuranceCoverageMode}};
 use soroban_sdk::{panic_with_error, token, Address, Bytes, BytesN, Env, Map, Vec};
 
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 100_000;
@@ -117,10 +117,12 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
         .instance()
         .get(&DataKey::FeeBps)
         .unwrap_or(0);
-    let fee_recipient_opt: Option<Address> = env
+    // Protocol fees go to the treasury when one is set, otherwise to the fee recipient.
+    let fee_destination: Option<Address> = env
         .storage()
         .instance()
-        .get(&DataKey2::FeeRecipient);
+        .get(&crate::types::DataKey6::Treasury)
+        .or_else(|| env.storage().instance().get(&DataKey2::FeeRecipient));
 
     // Apply reputation-gated fee discount if the payout recipient's credit score
     // meets the configured threshold.
@@ -300,13 +302,15 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
 
         if balance > 0 {
             // Calculate protocol fee (already adjusted for reputation discount)
-            let fee_amount = if effective_fee_bps > 0 && fee_recipient_opt.is_some() {
+            let fee_amount = if effective_fee_bps > 0 && fee_destination.is_some() {
                 (balance * (effective_fee_bps as i128)) / 10_000
             } else {
                 0
             };
+            // Admin commission is deducted from the same gross balance as the fee.
+            let commission_amount = admin_commission::commission_on(env, balance);
 
-            let mut payout_amount = balance - fee_amount;
+            let mut payout_amount = balance - fee_amount - commission_amount;
             if token_addr == base_token {
                 payout_amount -= holdback::hold_back(
                     env,
@@ -349,9 +353,18 @@ pub(crate) fn complete_round_payout(env: &Env, _paid_members: &Vec<Address>) {
                 record_member_payout(env, &payout_recipient, current_round, &token_addr, payout_amount);
             }
 
+            // Pay the admin's commission
+            if commission_amount > 0 {
+                let admin = admin_commission::admin(env);
+                client.transfer(&env.current_contract_address(), &admin, &commission_amount);
+                if token_addr == base_token {
+                    events::emit_admin_commission_paid(env, current_round, commission_amount, admin);
+                }
+            }
+
             // Transfer fee to fee recipient
             if fee_amount > 0 {
-                if let Some(fee_recipient) = fee_recipient_opt.clone() {
+                if let Some(fee_recipient) = fee_destination.clone() {
                     client.transfer(&env.current_contract_address(), &fee_recipient, &fee_amount);
                     
                     // Emit fee collected event (only for base token to avoid duplicates)

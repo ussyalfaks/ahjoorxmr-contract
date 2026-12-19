@@ -47,6 +47,7 @@ fn create_test_contract(env: &Env) -> (AhjoorContractClient, Address, Vec<Addres
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
     };
 
     client.init(
