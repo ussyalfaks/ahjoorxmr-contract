@@ -1360,6 +1360,21 @@ pub fn emit_milestone_rejected(e: &Env, escrow_id: u32, milestone_index: u32) {
     );
 }
 
+/// #1252: emitted when a late milestone's payout is reduced by `penalty_bps`
+/// and `penalty_amount` is refunded to the buyer.
+pub fn emit_milestone_late_penalty_applied(
+    e: &Env,
+    escrow_id: u32,
+    milestone_index: u32,
+    penalty_bps: u32,
+    penalty_amount: i128,
+) {
+    e.events().publish(
+        (soroban_sdk::Symbol::new(e, "MilestoneLatePenaltyApplied"),),
+        (escrow_id, milestone_index, penalty_bps, penalty_amount),
+    );
+}
+
 /// Event: Seller acknowledged top-up
 #[contractevent]
 #[derive(Clone, Debug)]
@@ -2096,6 +2111,44 @@ pub fn emit_deadline_extended_by_buyer(
         old_deadline,
         new_deadline,
         extended_at,
+    }
+    .publish(e);
+}
+
+// ── Mutual Force-Majeure Hold ────────────────────────────────────────────────
+
+/// Event: Buyer and seller jointly placed the escrow on a force-majeure hold.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ForceMajeureHoldStarted {
+    pub escrow_id: u32,
+    pub started_at: u64,
+    pub max_end: u64,
+}
+
+pub fn emit_force_majeure_hold_started(e: &Env, escrow_id: u32, started_at: u64, max_end: u64) {
+    ForceMajeureHoldStarted {
+        escrow_id,
+        started_at,
+        max_end,
+    }
+    .publish(e);
+}
+
+/// Event: A force-majeure hold ended; deadlines were extended by `held_seconds`.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ForceMajeureHoldEnded {
+    pub escrow_id: u32,
+    pub ended_at: u64,
+    pub held_seconds: u64,
+}
+
+pub fn emit_force_majeure_hold_ended(e: &Env, escrow_id: u32, ended_at: u64, held_seconds: u64) {
+    ForceMajeureHoldEnded {
+        escrow_id,
+        ended_at,
+        held_seconds,
     }
     .publish(e);
 }
