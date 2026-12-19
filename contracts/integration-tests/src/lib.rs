@@ -8,4 +8,4 @@ mod refund_payment_flow;
 mod reputation_registry_flow;
 mod rosca_payout_escrow_flow;
 mod rosca_payout_flow;
-mod treasury_fee_flow;
+mod rosca_treasury_fee_flow;

@@ -93,6 +93,7 @@ impl<'a> TestEnvironment<'a> {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         };
         rosca.init(&admin, &members, &CONTRIBUTION, &token, &3_600, &config, &None);
         rosca.set_reputation_registry(&admin, &Some(registry_id.clone()));

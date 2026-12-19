@@ -149,6 +149,7 @@ fn default_config() -> RoscaConfig {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
     }
 }
 

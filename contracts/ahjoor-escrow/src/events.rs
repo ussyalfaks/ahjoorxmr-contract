@@ -1995,6 +1995,42 @@ pub fn emit_revision_escalated_to_dispute(e: &Env, escrow_id: u32, request_id: u
     );
 }
 
+// --- Evidence Request Events (#1259) ---
+
+pub fn emit_evidence_requested(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    arbiter: Address,
+    party: Address,
+    response_deadline: u64,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequested"),),
+        (escrow_id, request_id, arbiter, party, response_deadline),
+    );
+}
+
+pub fn emit_evidence_request_responded(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    party: Address,
+    evidence_hash: BytesN<32>,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestResponded"),),
+        (escrow_id, request_id, party, evidence_hash),
+    );
+}
+
+pub fn emit_evidence_request_expired(e: &Env, escrow_id: u32, request_id: u32, party: Address) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestExpired"),),
+        (escrow_id, request_id, party),
+    );
+}
+
 // ── Keeper: Merchant Response Reminders ──────────────────────────────────────
 
 /// Event: A partial-release request is approaching its response deadline.

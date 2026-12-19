@@ -364,6 +364,8 @@ pub enum ExtError2 {
     DeductionsExceedDeposit = 122,
     /// #1167: caller is not the contract admin.
     NotAdmin = 123,
+    /// Reusable payment request: this payment would exceed its total amount cap.
+    PaymentRequestCapExceeded = 124,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -666,7 +668,7 @@ pub struct PaymentRequest {
     pub metadata: Option<Map<String, String>>,
 }
 
-/// Reusable merchant payment link with an optional use limit and expiry.
+/// Reusable merchant payment link with an optional use limit, total amount cap and expiry.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReusablePaymentRequest {
@@ -678,6 +680,12 @@ pub struct ReusablePaymentRequest {
     pub uses: u32,
     pub expires_at: Option<u64>,
     pub active: bool,
+    /// Optional cap on the sum of all payments collected through this link.
+    pub max_total_amount: Option<i128>,
+    /// Sum of amounts of all payments created through this link.
+    pub total_collected: i128,
+    /// `max_total_amount - total_collected`, or None when no cap is set.
+    pub remaining_total_amount: Option<i128>,
 }
 
 /// Consent record for zero-amount agreement signing (#307)
@@ -849,6 +857,53 @@ pub struct SubscriptionPlan {
     pub active: bool,
     /// Maximum number of seats this plan allows (`0` = unlimited / no seat management).
     pub max_seats: u32,
+}
+
+/// Pricing model of a subscription (#1158).
+///
+/// Subscriptions without a stored `PlanType` are `Fixed`: they charge
+/// `Subscription.amount` every interval. `Metered` charges
+/// `units * unit_price` at period end, capped at `cap_per_period`, where
+/// `units` is the usage the merchant reported during the period.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlanType {
+    Fixed,
+    Metered {
+        unit_price: i128,
+        cap_per_period: i128,
+    },
+}
+
+/// Current metered usage for a subscription period (#1158).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteredUsage {
+    pub subscription_id: u32,
+    /// Units reported by the merchant since the last charge.
+    pub units: u64,
+    pub unit_price: i128,
+    pub cap_per_period: i128,
+    /// Amount the next period-end charge would take: `min(units * unit_price, cap_per_period)`.
+    pub projected_charge: i128,
+}
+
+/// Errors for metered subscriptions (#1158).
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeteredError {
+    /// Subscription does not use metered pricing.
+    NotMeteredSubscription = 124,
+    /// Metered `unit_price` and `cap_per_period` must both be positive.
+    InvalidMeteredTerms = 125,
+    /// Reported usage units must be positive.
+    InvalidUsageUnits = 126,
+    /// Caller is not the subscription's merchant.
+    NotSubscriptionMerchant = 127,
+    /// Accumulated usage for the period would overflow `u64`.
+    UsageOverflow = 128,
+    /// Subscription is cancelled and no longer accepts usage.
+    SubscriptionCancelled = 129,
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,6 +1201,8 @@ pub enum DataKey {
     MerchantApproved(Address),
     /// Subscription record
     Subscription(u32),
+    /// Ledger timestamp at which a subscription was cancelled (#1281)
+    SubscriptionCancelledAt(u32),
     /// Index: (merchant, reference_hash) → Vec<u32> of payment IDs
     MerchantReference(Address, u32),
     /// Persistent: sha256 receipt hash for a completed payment (#65)
@@ -1303,6 +1360,49 @@ pub enum DataKey2 {
     RefundContract,
     /// Persistent: installment payment plan
     PaymentPlan(u32),
+    /// Persistent: customer-purchased gift card keyed by its code hash
+    GiftCard(BytesN<32>),
+    /// Persistent: fundraising campaign keyed by its campaign ID
+    Campaign(BytesN<32>),
+    /// Persistent: a backer's outstanding pledge to a campaign
+    CampaignPledge(BytesN<32>, Address),
+}
+
+/// Customer-purchased gift card for a merchant, redeemable by its holder.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GiftCard {
+    /// Merchant whose payments the card can be redeemed against.
+    pub merchant: Address,
+    /// Token the card is denominated in (held by the contract).
+    pub token: Address,
+    /// Customer who bought the card; may reclaim the balance after expiry.
+    pub purchaser: Address,
+    /// Current holder; the only address allowed to transfer or redeem.
+    pub holder: Address,
+    /// Remaining unredeemed balance in token units.
+    pub balance: i128,
+    /// Ledger timestamp after which redemption stops and the purchaser may reclaim.
+    pub expiry: u64,
+}
+
+/// Merchant fundraising campaign. Pledges are held by the contract until the
+/// merchant settles (goal reached) or backers reclaim (goal missed after deadline).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Campaign {
+    /// Merchant that created the campaign and may settle it.
+    pub merchant: Address,
+    /// Token pledged to and paid out by the campaign.
+    pub token: Address,
+    /// Amount that must be pledged for the merchant to settle.
+    pub goal: i128,
+    /// Ledger timestamp after which pledges are closed.
+    pub deadline: u64,
+    /// Total currently pledged and held by the contract.
+    pub raised: i128,
+    /// Set once the merchant has settled; blocks further pledges and reclaims.
+    pub settled: bool,
 }
 
 /// Overflow DataKey3 — split from DataKey2 (50-variant limit).
@@ -1450,11 +1550,10 @@ pub enum DataKey4 {
     TokenFeeCaps(Address),
     /// Instance: global `ahjoor-pause-registry` consulted by `require_not_paused`.
     PauseRegistry,
-    /// #1262: Instance: reputation registry that dispute outcomes are reported to.
-    /// Absent = reporting disabled.
-    ReputationRegistry,
-    /// #1262: Persistent: lifetime count of disputes a party (customer or merchant) has lost.
-    DisputesLost(Address),
+    /// #1158: Persistent: pricing model of a metered subscription (absent = fixed)
+    SubscriptionPlanType(u32),
+    /// #1158: Persistent: usage units reported in the current period (absent = 0)
+    MeteredUsage(u32),
 }
 
 mod price_quotes;
@@ -1703,6 +1802,7 @@ impl AhjoorPaymentsContract {
         amount: i128,
         max_uses: Option<u32>,
         expires_at: Option<u64>,
+        max_total_amount: Option<i128>,
     ) -> u32 {
         Self::require_not_paused(&env);
         merchant.require_auth();
@@ -1711,6 +1811,10 @@ impl AhjoorPaymentsContract {
             panic!("Payment amount must be positive");
         }
         if max_uses == Some(0) {
+            panic_with_error!(&env, ExtError::InvalidAmount);
+        }
+        // The cap must be able to admit at least one payment of `amount`.
+        if max_total_amount.is_some_and(|cap| cap < amount) {
             panic_with_error!(&env, ExtError::InvalidAmount);
         }
         if expires_at.is_some_and(|expiry| expiry <= env.ledger().timestamp()) {
@@ -1741,6 +1845,9 @@ impl AhjoorPaymentsContract {
             uses: 0,
             expires_at,
             active: true,
+            max_total_amount,
+            total_collected: 0,
+            remaining_total_amount: max_total_amount,
         };
         let key = DataKey3::PaymentRequest(request_id);
         env.storage().persistent().set(&key, &request);
@@ -1780,6 +1887,20 @@ impl AhjoorPaymentsContract {
         }
         if request.max_uses.is_some_and(|max_uses| request.uses >= max_uses) {
             panic_with_error!(&env, ExtError::PaymentRequestExhausted);
+        }
+        if let Some(max_total) = request.max_total_amount {
+            // `total_collected` never exceeds `max_total`, so this subtraction cannot overflow.
+            let remaining = max_total - request.total_collected;
+            if request.amount > remaining {
+                panic_with_error!(&env, ExtError2::PaymentRequestCapExceeded);
+            }
+            request.total_collected += request.amount;
+            request.remaining_total_amount = Some(remaining - request.amount);
+        } else {
+            request.total_collected = request
+                .total_collected
+                .checked_add(request.amount)
+                .expect("Payment request total overflow");
         }
 
         request.uses = request
@@ -4812,6 +4933,362 @@ impl AhjoorPaymentsContract {
             .expect("Voucher not found")
     }
 
+    /// Customer buys a gift card for `merchant` worth `amount` of `token`.
+    /// The contract holds the funds. The card is identified by `code_hash` and
+    /// starts out held by the purchaser, who can transfer it to another address.
+    /// `expiry` is a ledger timestamp after which the purchaser can reclaim any
+    /// unredeemed balance.
+    pub fn buy_gift_card(
+        env: Env,
+        purchaser: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        code_hash: BytesN<32>,
+        expiry: u64,
+    ) {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        if amount <= 0 {
+            panic!("Gift card amount must be positive");
+        }
+        if expiry <= env.ledger().timestamp() {
+            panic!("Gift card expiry must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Gift card with this code_hash already exists");
+        }
+
+        let client = token::Client::new(&env, &token);
+        client.transfer(&purchaser, &env.current_contract_address(), &amount);
+
+        let card = GiftCard {
+            merchant: merchant.clone(),
+            token,
+            purchaser: purchaser.clone(),
+            holder: purchaser.clone(),
+            balance: amount,
+            expiry,
+        };
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_purchased(&env, code_hash, merchant, purchaser, amount, expiry);
+    }
+
+    /// Current holder transfers the gift card to `new_holder`.
+    pub fn transfer_gift_card(
+        env: Env,
+        holder: Address,
+        code_hash: BytesN<32>,
+        new_holder: Address,
+    ) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can transfer it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+
+        card.holder = new_holder.clone();
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_gift_card_transferred(&env, code_hash, holder, new_holder);
+    }
+
+    /// Current holder redeems `amount` of the gift card against the card's merchant.
+    /// The amount is paid from the contract to the merchant. Partial redemptions
+    /// reduce the remaining balance.
+    pub fn redeem_gift_card(env: Env, holder: Address, code_hash: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        holder.require_auth();
+
+        if amount <= 0 {
+            panic!("Redemption amount must be positive");
+        }
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.holder != holder {
+            panic!("Only the gift card holder can redeem it");
+        }
+        if env.ledger().timestamp() > card.expiry {
+            panic!("Gift card has expired");
+        }
+        if amount > card.balance {
+            panic!("Redemption amount exceeds gift card balance");
+        }
+
+        card.balance -= amount;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &card.merchant, &amount);
+
+        events::emit_gift_card_redeemed(
+            &env,
+            code_hash,
+            holder,
+            card.merchant.clone(),
+            amount,
+            card.balance,
+        );
+    }
+
+    /// Purchaser reclaims the unredeemed balance of a gift card after its expiry.
+    pub fn reclaim_gift_card(env: Env, purchaser: Address, code_hash: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        purchaser.require_auth();
+
+        let key = DataKey4::GiftCard(code_hash.clone());
+        let mut card: GiftCard = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Gift card not found");
+
+        if card.purchaser != purchaser {
+            panic!("Only the gift card purchaser can reclaim it");
+        }
+        if env.ledger().timestamp() <= card.expiry {
+            panic!("Gift card has not expired");
+        }
+
+        let amount = card.balance;
+        if amount <= 0 {
+            panic!("Gift card has no remaining balance");
+        }
+
+        card.balance = 0;
+        env.storage().persistent().set(&key, &card);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &card.token);
+        client.transfer(&env.current_contract_address(), &purchaser, &amount);
+
+        events::emit_gift_card_reclaimed(&env, code_hash, purchaser, amount);
+        amount
+    }
+
+    /// Get gift card details by code hash.
+    pub fn get_gift_card(env: Env, code_hash: BytesN<32>) -> GiftCard {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::GiftCard(code_hash))
+            .expect("Gift card not found")
+    }
+
+    /// Merchant opens a fundraising campaign identified by `campaign_id`, raising
+    /// `goal` of `token` by `deadline` (ledger timestamp).
+    pub fn create_campaign(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        campaign_id: BytesN<32>,
+        goal: i128,
+        deadline: u64,
+    ) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        if goal <= 0 {
+            panic!("Campaign goal must be positive");
+        }
+        if deadline <= env.ledger().timestamp() {
+            panic!("Campaign deadline must be in the future");
+        }
+        Self::require_token_accepted(&env, &merchant, &token);
+        Self::require_merchant_approved(&env, &merchant);
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("Campaign with this id already exists");
+        }
+
+        let campaign = Campaign {
+            merchant: merchant.clone(),
+            token: token.clone(),
+            goal,
+            deadline,
+            raised: 0,
+            settled: false,
+        };
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_created(&env, campaign_id, merchant, token, goal, deadline);
+    }
+
+    /// Backer pledges `amount` to a campaign before its deadline. Funds are held
+    /// by the contract until the merchant settles or the backer reclaims.
+    pub fn pledge_campaign(env: Env, backer: Address, campaign_id: BytesN<32>, amount: i128) {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        if amount <= 0 {
+            panic!("Pledge amount must be positive");
+        }
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if env.ledger().timestamp() > campaign.deadline {
+            panic!("Campaign deadline has passed");
+        }
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&backer, &env.current_contract_address(), &amount);
+
+        campaign.raised += amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let pledged: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&pledge_key, &(pledged + amount));
+        env.storage()
+            .persistent()
+            .extend_ttl(&pledge_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        events::emit_campaign_pledged(&env, campaign_id, backer, amount, campaign.raised);
+    }
+
+    /// Merchant settles a campaign whose goal has been reached, releasing all
+    /// pledged funds to the merchant. Returns the amount paid out.
+    pub fn settle_campaign(env: Env, merchant: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if campaign.merchant != merchant {
+            panic!("Only the campaign merchant can settle it");
+        }
+        if campaign.settled {
+            panic!("Campaign has already been settled");
+        }
+        if campaign.raised < campaign.goal {
+            panic!("Campaign goal has not been reached");
+        }
+
+        let amount = campaign.raised;
+        campaign.settled = true;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &merchant, &amount);
+
+        events::emit_campaign_settled(&env, campaign_id, merchant, amount);
+        amount
+    }
+
+    /// Backer reclaims their full pledge after the deadline, if the campaign's
+    /// goal was missed. Returns the amount refunded.
+    pub fn reclaim_campaign_pledge(env: Env, backer: Address, campaign_id: BytesN<32>) -> i128 {
+        Self::require_not_paused(&env);
+        backer.require_auth();
+
+        let key = DataKey4::Campaign(campaign_id.clone());
+        let mut campaign: Campaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Campaign not found");
+
+        if env.ledger().timestamp() <= campaign.deadline {
+            panic!("Campaign has not ended");
+        }
+        if campaign.raised >= campaign.goal {
+            panic!("Campaign goal was reached; pledges cannot be reclaimed");
+        }
+
+        let pledge_key = DataKey4::CampaignPledge(campaign_id.clone(), backer.clone());
+        let amount: i128 = env.storage().persistent().get(&pledge_key).unwrap_or(0);
+        if amount <= 0 {
+            panic!("No pledge to reclaim");
+        }
+
+        env.storage().persistent().remove(&pledge_key);
+        campaign.raised -= amount;
+        env.storage().persistent().set(&key, &campaign);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        let client = token::Client::new(&env, &campaign.token);
+        client.transfer(&env.current_contract_address(), &backer, &amount);
+
+        events::emit_campaign_pledge_reclaimed(&env, campaign_id, backer, amount);
+        amount
+    }
+
+    /// Get campaign details by campaign ID.
+    pub fn get_campaign(env: Env, campaign_id: BytesN<32>) -> Campaign {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::Campaign(campaign_id))
+            .expect("Campaign not found")
+    }
+
+    /// Get a backer's outstanding pledge to a campaign (0 if none).
+    pub fn get_campaign_pledge(env: Env, campaign_id: BytesN<32>, backer: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::CampaignPledge(campaign_id, backer))
+            .unwrap_or(0)
+    }
+
     /// Create a payment with an optional voucher code hash for discount.
     /// The discount is applied to the required payment amount.
     pub fn create_payment_with_voucher(
@@ -6993,7 +7470,14 @@ impl AhjoorPaymentsContract {
         let trial_just_ended = sub.charges_count == 0 && sub.trial_ends_at > 0;
 
         let client = token::Client::new(&env, &sub.token);
-        let mut charge_amount = sub.amount;
+        let metered = Self::get_metered_terms(&env, subscription_id);
+        let mut charge_amount = match metered {
+            Some((unit_price, cap_per_period)) => {
+                let units = Self::get_usage_units(&env, subscription_id);
+                Self::metered_charge(units, unit_price, cap_per_period)
+            }
+            None => sub.amount,
+        };
         if sub.pending_prorated_credit > 0 {
             // Apply one-time credit on the first charge after plan change.
             if sub.pending_prorated_credit >= charge_amount {
@@ -7013,6 +7497,13 @@ impl AhjoorPaymentsContract {
         sub.last_charged_at = now;
         sub.charges_count += 1;
         sub.next_due_ledger = u64::from(env.ledger().sequence()) + Self::seconds_to_ledgers(sub.interval_seconds);
+
+        // Metered usage is consumed by this charge; the next period starts at zero.
+        if metered.is_some() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey4::MeteredUsage(subscription_id));
+        }
 
         // Flush seat removals that were queued during the previous period.
         if let Some(plan_id) = sub.plan_id {
@@ -7070,6 +7561,20 @@ impl AhjoorPaymentsContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
+        // #1281: remember when the subscription was cancelled so the unused
+        // part of the current period can be prorated. The first cancellation wins.
+        let cancelled_key = DataKey::SubscriptionCancelledAt(subscription_id);
+        if !env.storage().persistent().has(&cancelled_key) {
+            env.storage()
+                .persistent()
+                .set(&cancelled_key, &env.ledger().timestamp());
+            env.storage().persistent().extend_ttl(
+                &cancelled_key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
         events::emit_subscription_cancelled(&env, subscription_id, caller);
     }
 
@@ -7079,6 +7584,52 @@ impl AhjoorPaymentsContract {
             .persistent()
             .get(&DataKey::Subscription(subscription_id))
             .expect("Subscription not found")
+    }
+
+    /// #1281: Prorated amount of the subscription's last charge that is unused if
+    /// the subscription is cancelled at `cancelled_at` (ledger timestamp).
+    ///
+    /// The paid period is `[last_charged_at, last_charged_at + interval_seconds)`.
+    /// Cancelling at the start of the period leaves the full amount unused, at the
+    /// end leaves 0, and in between the amount is scaled by the remaining time
+    /// (rounded down). Returns 0 if the subscription was never charged.
+    pub fn get_prorated_refund_amount(env: Env, subscription_id: u32, cancelled_at: u64) -> i128 {
+        let sub = Self::get_subscription(env, subscription_id);
+        Self::unused_period_amount(&sub, cancelled_at)
+    }
+
+    /// #1281: Subscriber and prorated refund amount for a cancelled subscription,
+    /// using the recorded cancellation time. Panics if the subscription has not
+    /// been cancelled.
+    pub fn get_subscription_prorated_refund(env: Env, subscription_id: u32) -> (Address, i128) {
+        let sub = Self::get_subscription(env.clone(), subscription_id);
+        let cancelled_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SubscriptionCancelledAt(subscription_id))
+            .expect("Subscription not cancelled");
+        let amount = Self::unused_period_amount(&sub, cancelled_at);
+        (sub.subscriber, amount)
+    }
+
+    fn unused_period_amount(sub: &Subscription, cancelled_at: u64) -> i128 {
+        if sub.last_charged_at == 0 || sub.interval_seconds == 0 {
+            return 0;
+        }
+        let period_start = sub.last_charged_at;
+        let period_end = period_start + sub.interval_seconds;
+        if cancelled_at >= period_end {
+            return 0;
+        }
+        let remaining = if cancelled_at <= period_start {
+            sub.interval_seconds
+        } else {
+            period_end - cancelled_at
+        };
+        sub.amount
+            .checked_mul(remaining as i128)
+            .expect("Proration overflow")
+            / (sub.interval_seconds as i128)
     }
 
     // --- Subscription Pause / Resume (#124) ---
@@ -7552,6 +8103,96 @@ impl AhjoorPaymentsContract {
 
         events::emit_bulk_expire_completed(&env, expired_count, refund_total);
         env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        skipped
+    }
+
+    /// Merchant cancels a batch of its own pending payments (#1273).
+    /// Cap: the admin-configured max batch size (`set_max_batch_size`).
+    /// Each cancelled payment is refunded in full to its customer and emits
+    /// PaymentCancelledByMerchant and PaymentStatusChanged.
+    /// IDs that are unknown or no longer Pending are skipped and returned.
+    /// A payment belonging to another merchant aborts the whole call.
+    pub fn merchant_bulk_cancel_pending(
+        env: Env,
+        merchant: Address,
+        payment_ids: Vec<u32>,
+    ) -> Vec<u32> {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let batch_len = payment_ids.len();
+        if batch_len == 0 {
+            panic!("Batch cannot be empty");
+        }
+        let max_batch_size: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxBatchSize)
+            .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+        if batch_len > max_batch_size {
+            panic!("Batch size exceeds maximum allowed");
+        }
+
+        let mut skipped: Vec<u32> = Vec::new(&env);
+        for payment_id in payment_ids.iter() {
+            let Some(mut payment) = env
+                .storage()
+                .persistent()
+                .get::<_, Payment>(&DataKey::Payment(payment_id))
+            else {
+                skipped.push_back(payment_id);
+                continue;
+            };
+
+            if payment.merchant != merchant {
+                panic!("Only the payment merchant can cancel");
+            }
+            if payment.status != PaymentStatus::Pending {
+                skipped.push_back(payment_id);
+                continue;
+            }
+
+            let refund_amount = payment.amount - payment.refunded_amount;
+            if refund_amount > 0 {
+                let token_client = token::Client::new(&env, &payment.token);
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &payment.customer,
+                    &refund_amount,
+                );
+            }
+
+            let old_status = payment.status;
+            payment.status = PaymentStatus::Refunded;
+            payment.refunded_amount = payment.amount;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id), &payment);
+            env.storage().persistent().extend_ttl(
+                &DataKey::Payment(payment_id),
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+
+            Self::inc_global_refunded(&env, &payment.token, refund_amount);
+            Self::inc_merchant_refunded(&env, &merchant, &payment.token, refund_amount);
+            events::emit_payment_cancelled_by_merchant(
+                &env,
+                payment_id,
+                payment.customer.clone(),
+                refund_amount,
+            );
+            events::emit_payment_status_changed(
+                &env,
+                payment_id,
+                old_status,
+                PaymentStatus::Refunded,
+            );
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         skipped
     }
 
@@ -13930,6 +14571,9 @@ mod test_notification_keys;
 
 #[cfg(test)]
 mod test_external_id_multisig_voucher;
+mod test_gift_card;
+#[cfg(test)]
+mod test_campaign;
 
 #[cfg(test)]
 mod test_merchant_ban;
@@ -13969,6 +14613,9 @@ mod test_recurring_payment;
 mod test_subscription_v2;
 
 #[cfg(test)]
+mod test_subscription_prorated_refund;
+
+#[cfg(test)]
 mod test_cross_token_invoice;
 
 #[cfg(test)]
@@ -14001,5 +14648,7 @@ pub use events::*;
 mod test_split_bill;
 #[cfg(test)]
 mod test_subscription_seats;
+#[cfg(test)]
+mod test_metered_subscription;
 #[cfg(test)]
 mod test_payment_request_tip_split;
