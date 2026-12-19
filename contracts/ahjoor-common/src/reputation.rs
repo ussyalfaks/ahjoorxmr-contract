@@ -439,6 +439,26 @@ mod tests {
     }
 
     #[test]
+    fn test_source_correction_leaves_other_sources_unchanged() {
+        let s = setup();
+        s.client.allow_source(&s.admin, &s.rosca, &1);
+        s.client.allow_source(&s.admin, &s.refund, &1);
+        s.client.report_signal(&s.rosca, &s.user, &0, &2_000);
+        s.client.report_signal(&s.refund, &s.user, &7, &8_000);
+
+        // The reporting source corrects its own signal.
+        s.client.report_signal(&s.rosca, &s.user, &0, &6_000);
+
+        let signals = s.client.get_signals(&s.user);
+        assert_eq!(signals.len(), 2);
+        let other = signals.get(1).unwrap();
+        assert_eq!(other.source, s.refund);
+        assert_eq!(other.raw_score, 7);
+        assert_eq!(other.score, 8_000);
+        assert_eq!(s.client.get_reputation(&s.user).combined_score, Some(7_000));
+    }
+
+    #[test]
     fn test_removed_source_excluded_from_reputation() {
         let s = setup();
         s.client.allow_source(&s.admin, &s.rosca, &1);
