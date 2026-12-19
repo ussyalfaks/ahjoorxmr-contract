@@ -198,6 +198,15 @@ pub struct PaymentCancelledByCustomer {
     pub payment_id: u32,
 }
 
+/// Event: Merchant cancelled a pending payment in a bulk cancellation (#1273)
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PaymentCancelledByMerchant {
+    pub payment_id: u32,
+    pub customer: Address,
+    pub refund_amount: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug)]
 pub struct CustomerBlocked {
@@ -613,6 +622,20 @@ pub fn emit_payment_captured(e: &Env, payment_id: u32, amount: i128) {
 
 pub fn emit_payment_cancelled_by_customer(e: &Env, payment_id: u32) {
     PaymentCancelledByCustomer { payment_id }.publish(e);
+}
+
+pub fn emit_payment_cancelled_by_merchant(
+    e: &Env,
+    payment_id: u32,
+    customer: Address,
+    refund_amount: i128,
+) {
+    PaymentCancelledByMerchant {
+        payment_id,
+        customer,
+        refund_amount,
+    }
+    .publish(e);
 }
 
 pub fn emit_payment_partial_refund(

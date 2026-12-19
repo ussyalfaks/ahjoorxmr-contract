@@ -71,6 +71,7 @@ fn test_skip_success_pays_fee_and_excludes_defaulter() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
@@ -144,6 +145,7 @@ fn test_skip_limit_enforced() {
             randomize_payout_order: false,
             reserve_enabled: false,
             reserve_contribution_bps: 0,
+            admin_commission_bps: 0,
         },
         &None,
     );
@@ -195,6 +197,7 @@ fn test_skip_deadline_enforced() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
@@ -244,6 +247,7 @@ fn test_cannot_skip_after_contribution() {
         randomize_payout_order: false,
         reserve_enabled: false,
         reserve_contribution_bps: 0,
+        admin_commission_bps: 0,
         },
         &None,
     );
