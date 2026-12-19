@@ -387,6 +387,32 @@ pub fn emit_escrow_receipt_burned(e: &Env, receipt_id: u32, escrow_id: u32) {
     EscrowReceiptBurned { receipt_id, escrow_id }.publish(e);
 }
 
+/// Event: Upfront advance released to the seller on acceptance
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct AdvanceReleased {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub advance_amount: i128,
+    pub remaining_amount: i128,
+}
+
+pub fn emit_advance_released(
+    e: &Env,
+    escrow_id: u32,
+    seller: Address,
+    advance_amount: i128,
+    remaining_amount: i128,
+) {
+    AdvanceReleased {
+        escrow_id,
+        seller,
+        advance_amount,
+        remaining_amount,
+    }
+    .publish(e);
+}
+
 pub fn emit_partial_released(
     e: &Env,
     escrow_id: u32,
@@ -1969,6 +1995,42 @@ pub fn emit_revision_escalated_to_dispute(e: &Env, escrow_id: u32, request_id: u
     );
 }
 
+// --- Evidence Request Events (#1259) ---
+
+pub fn emit_evidence_requested(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    arbiter: Address,
+    party: Address,
+    response_deadline: u64,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequested"),),
+        (escrow_id, request_id, arbiter, party, response_deadline),
+    );
+}
+
+pub fn emit_evidence_request_responded(
+    e: &Env,
+    escrow_id: u32,
+    request_id: u32,
+    party: Address,
+    evidence_hash: BytesN<32>,
+) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestResponded"),),
+        (escrow_id, request_id, party, evidence_hash),
+    );
+}
+
+pub fn emit_evidence_request_expired(e: &Env, escrow_id: u32, request_id: u32, party: Address) {
+    e.events().publish(
+        (Symbol::new(e, "EvidenceRequestExpired"),),
+        (escrow_id, request_id, party),
+    );
+}
+
 // ── Keeper: Merchant Response Reminders ──────────────────────────────────────
 
 /// Event: A partial-release request is approaching its response deadline.
@@ -2099,4 +2161,133 @@ pub fn emit_multi_asset_escrow_refunded(e: &Env, escrow_id: u32, asset_count: u3
         asset_count,
     }
     .publish(e);
+}
+
+/// Event: A basis-point share of every asset in a multi-asset escrow released to its seller(s).
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowPartiallyReleased {
+    pub escrow_id: u32,
+    pub release_bps: u32,
+}
+
+pub fn emit_multi_asset_escrow_partially_released(e: &Env, escrow_id: u32, release_bps: u32) {
+    MultiAssetEscrowPartiallyReleased {
+        escrow_id,
+        release_bps,
+    }
+    .publish(e);
+}
+
+/// Event: A multi-asset escrow was disputed by the buyer or a seller.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetEscrowDisputed {
+    pub escrow_id: u32,
+    pub disputer: Address,
+    pub reason: String,
+}
+
+pub fn emit_multi_asset_escrow_disputed(e: &Env, escrow_id: u32, disputer: Address, reason: String) {
+    MultiAssetEscrowDisputed {
+        escrow_id,
+        disputer,
+        reason,
+    }
+    .publish(e);
+}
+
+/// Event: The arbiter resolved a disputed multi-asset escrow with a buyer percentage.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct MultiAssetDisputeResolved {
+    pub escrow_id: u32,
+    pub arbiter: Address,
+    pub buyer_percent: u32,
+    pub rationale_hash: BytesN<32>,
+}
+
+pub fn emit_multi_asset_dispute_resolved(
+    e: &Env,
+    escrow_id: u32,
+    arbiter: Address,
+    buyer_percent: u32,
+    rationale_hash: BytesN<32>,
+) {
+    MultiAssetDisputeResolved {
+        escrow_id,
+        arbiter,
+        buyer_percent,
+        rationale_hash,
+    }
+    .publish(e);
+}
+
+// --- #1248: Seller preferred payout token via swap router ---
+
+/// Event: Seller set (or cleared) the token their release payout is swapped into.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PreferredPayoutTokenSet {
+    pub escrow_id: u32,
+    pub seller: Address,
+    pub token: Address,
+}
+
+/// Event: A release payout was swapped into the seller's preferred token.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutSwapped {
+    pub escrow_id: u32,
+    pub recipient: Address,
+    pub input_token: Address,
+    pub output_token: Address,
+    pub input_amount: i128,
+    pub output_amount: i128,
+}
+
+/// Event: A release payout swap failed and the payout fell back to the escrow token.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PayoutSwapFallback {
+    pub escrow_id: u32,
+    pub recipient: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub reason: Symbol,
+}
+
+pub fn emit_preferred_payout_token_set(e: &Env, escrow_id: u32, seller: Address, token: Address) {
+    PreferredPayoutTokenSet { escrow_id, seller, token }.publish(e);
+}
+
+pub fn emit_payout_swapped(
+    e: &Env,
+    escrow_id: u32,
+    recipient: Address,
+    input_token: Address,
+    output_token: Address,
+    input_amount: i128,
+    output_amount: i128,
+) {
+    PayoutSwapped {
+        escrow_id,
+        recipient,
+        input_token,
+        output_token,
+        input_amount,
+        output_amount,
+    }
+    .publish(e);
+}
+
+pub fn emit_payout_swap_fallback(
+    e: &Env,
+    escrow_id: u32,
+    recipient: Address,
+    token: Address,
+    amount: i128,
+    reason: Symbol,
+) {
+    PayoutSwapFallback { escrow_id, recipient, token, amount, reason }.publish(e);
 }

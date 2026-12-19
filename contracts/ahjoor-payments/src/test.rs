@@ -4288,6 +4288,81 @@ fn test_bulk_expire_cap_enforced() {
 }
 
 // ===========================================================================
+//  #1273 Merchant bulk cancellation of pending payments
+// ===========================================================================
+
+#[test]
+fn test_merchant_bulk_cancel_pending_refunds_in_full() {
+    let s = setup();
+    s.init();
+    let customer = Address::generate(&s.env);
+    let merchant = Address::generate(&s.env);
+    s.token_admin_client.mint(&customer, &1000);
+
+    let pid0 = s.client.create_payment(&customer, &merchant, &100, &s.token_addr, &None, &None, &None);
+    let pid1 = s.client.create_payment(&customer, &merchant, &200, &s.token_addr, &None, &None, &None);
+    let balance_before = s.token_client.balance(&customer);
+
+    let skipped = s.client.merchant_bulk_cancel_pending(&merchant, &vec![&s.env, pid0, pid1]);
+
+    assert_eq!(skipped.len(), 0);
+    assert_eq!(s.client.get_payment(&pid0).status, PaymentStatus::Refunded);
+    assert_eq!(s.client.get_payment(&pid1).status, PaymentStatus::Refunded);
+    assert_eq!(s.token_client.balance(&customer), balance_before + 300);
+}
+
+#[test]
+fn test_merchant_bulk_cancel_pending_skips_non_pending() {
+    let s = setup();
+    s.init();
+    let customer = Address::generate(&s.env);
+    let merchant = Address::generate(&s.env);
+    s.token_admin_client.mint(&customer, &1000);
+
+    let pid0 = s.client.create_payment(&customer, &merchant, &100, &s.token_addr, &None, &None, &None);
+    let pid1 = s.client.create_payment(&customer, &merchant, &200, &s.token_addr, &None, &None, &None);
+    s.client.complete_payment(&pid1);
+
+    let skipped = s.client.merchant_bulk_cancel_pending(&merchant, &vec![&s.env, pid0, pid1]);
+
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped.get(0).unwrap(), pid1);
+    assert_eq!(s.client.get_payment(&pid0).status, PaymentStatus::Refunded);
+    assert_eq!(s.client.get_payment(&pid1).status, PaymentStatus::Completed);
+}
+
+#[test]
+#[should_panic(expected = "Only the payment merchant can cancel")]
+fn test_merchant_bulk_cancel_pending_rejects_other_merchant() {
+    let s = setup();
+    s.init();
+    let customer = Address::generate(&s.env);
+    let merchant = Address::generate(&s.env);
+    let other = Address::generate(&s.env);
+    s.token_admin_client.mint(&customer, &1000);
+
+    let pid = s.client.create_payment(&customer, &merchant, &100, &s.token_addr, &None, &None, &None);
+    s.client.merchant_bulk_cancel_pending(&other, &vec![&s.env, pid]);
+}
+
+#[test]
+#[should_panic(expected = "Batch size exceeds maximum allowed")]
+fn test_merchant_bulk_cancel_pending_respects_max_batch_size() {
+    let s = setup();
+    s.init();
+    let customer = Address::generate(&s.env);
+    let merchant = Address::generate(&s.env);
+    s.token_admin_client.mint(&customer, &1000);
+    s.client.set_max_batch_size(&2);
+
+    let mut ids = soroban_sdk::Vec::new(&s.env);
+    for _ in 0..3 {
+        ids.push_back(s.client.create_payment(&customer, &merchant, &100, &s.token_addr, &None, &None, &None));
+    }
+    s.client.merchant_bulk_cancel_pending(&merchant, &ids);
+}
+
+// ===========================================================================
 //  #124 Subscription Pause and Resume
 // ===========================================================================
 

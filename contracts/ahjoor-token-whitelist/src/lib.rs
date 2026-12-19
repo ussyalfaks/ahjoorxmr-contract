@@ -80,19 +80,18 @@ pub enum Error {
     CuratorProposalLimitReached = 23,
     /// Curator open-proposal limit must be at least 1.
     InvalidCuratorLimit = 24,
-    /// #1300: Max oracle price age must be greater than zero.
-    InvalidMaxPriceAge = 25,
-    /// #1302: Listing review period must be greater than zero.
-    InvalidReviewPeriod = 26,
-    /// #1302: Token has no listing review period configured.
-    ReviewPeriodNotSet = 27,
-    /// #1304: Clawback-enabled asset listed without the explicit opt-in.
-    ClawbackOptInRequired = 28,
-    /// #1304: Issuer flags are not a valid Stellar combination
-    /// (clawback requires auth-revocable).
-    InvalidAssetFlags = 29,
-    /// #1304: Declared AUTH_REQUIRED flag disagrees with what the SAC reports.
-    AssetFlagsMismatch = 30,
+    /// #1299: Listing fee amount must be positive and the treasury must not
+    /// be this contract.
+    InvalidListingFee = 25,
+    /// #1301: The token has no peg configuration.
+    TokenNotPegged = 26,
+    /// #1301: Peg target must be positive, the max deviation within
+    /// 1..=10_000 bps and the max price age non-zero.
+    InvalidPegConfig = 27,
+    /// #1301: The oracle returned no usable price for the pegged token.
+    OraclePriceUnavailable = 28,
+    /// #1301: The oracle price is older than the peg's max price age.
+    OraclePriceStale = 29,
 }
 
 #[contracttype]
@@ -131,6 +130,9 @@ pub struct SuspensionRecord {
 pub enum SuspensionActor {
     Admin,
     Guardian,
+    /// #1301: Applied by `check_peg` when a pegged token's oracle price
+    /// deviates beyond its limit. Only the admin can lift it.
+    DepegMonitor,
 }
 
 #[contracttype]
@@ -475,8 +477,14 @@ const DEFAULT_CURATOR_MAX_OPEN_PROPOSALS: u32 = 3;
 
 mod events;
 mod client;
+pub mod listing_fee;
+pub mod peg;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_listing_fee;
+#[cfg(test)]
+mod test_peg;
 #[cfg(test)]
 mod test_contract_allowlist;
 #[cfg(test)]
@@ -509,6 +517,12 @@ mod test_change_log;
 mod test_sac_flags;
 
 pub use client::TokenWhitelistClient;
+pub use listing_fee::ListingFeeConfig;
+pub use peg::PegConfig;
+#[cfg(feature = "contract")]
+use listing_fee::ListingFeeKey;
+#[cfg(feature = "contract")]
+use peg::PegKey;
 
 #[cfg(feature = "contract")]
 #[contract]
@@ -1234,6 +1248,157 @@ impl TokenWhitelistContract {
             .instance()
             .get(&DataKey::MaxGuardianSuspensionLedgers)
             .unwrap_or(0)
+    }
+
+    // ==================== STABLECOIN DEPEG MONITOR (#1301) ====================
+
+    /// Admin: mark a whitelisted `token` as pegged to `target_price` (in the
+    /// oracle's price scale) against `quote`, read from `oracle`. `check_peg`
+    /// suspends the token once the price deviates by more than
+    /// `max_deviation_bps`, using prices at most `max_price_age_secs` old.
+    /// Replaces any previous peg configuration for the token.
+    pub fn set_token_peg(
+        env: Env,
+        admin: Address,
+        token: Address,
+        oracle: Address,
+        quote: Address,
+        target_price: i128,
+        max_deviation_bps: u32,
+        max_price_age_secs: u64,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if !Self::is_whitelisted(env.clone(), token.clone()) {
+            panic_with_error!(&env, Error::TokenNotWhitelisted);
+        }
+        if target_price <= 0
+            || max_deviation_bps == 0
+            || max_deviation_bps > 10_000
+            || max_price_age_secs == 0
+        {
+            panic_with_error!(&env, Error::InvalidPegConfig);
+        }
+        let key = PegKey::TokenPeg(token.clone());
+        env.storage().persistent().set(
+            &key,
+            &PegConfig {
+                oracle: oracle.clone(),
+                quote: quote.clone(),
+                target_price,
+                max_deviation_bps,
+                max_price_age_secs,
+            },
+        );
+        env.storage().persistent().extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenPegSet {
+            token,
+            oracle,
+            quote,
+            target_price,
+            max_deviation_bps,
+            max_price_age_secs,
+        }
+        .publish(&env);
+    }
+
+    /// Admin: stop monitoring `token`'s peg. Does not lift an active
+    /// suspension; use `lift_token_suspension` for that.
+    pub fn remove_token_peg(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        let key = PegKey::TokenPeg(token.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::TokenNotPegged);
+        }
+        env.storage().persistent().remove(&key);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenPegRemoved { token }.publish(&env);
+    }
+
+    pub fn get_token_peg(env: Env, token: Address) -> Option<PegConfig> {
+        env.storage().persistent().get(&PegKey::TokenPeg(token))
+    }
+
+    /// Permissionless: reads `token`'s oracle price and, if it deviates from
+    /// the peg target by more than the configured limit, suspends the token
+    /// with no expiry. Only the admin can reinstate it, with
+    /// `lift_token_suspension`. Returns `true` when the token is depegged
+    /// (suspended now or already by an earlier check), `false` when the
+    /// price is within the peg.
+    ///
+    /// Fails with `TokenNotPegged`, `TokenNotWhitelisted`,
+    /// `OraclePriceUnavailable` (no price, a non-positive price or a failing
+    /// oracle) or `OraclePriceStale`, so a missing or old price never
+    /// suspends a token.
+    pub fn check_peg(env: Env, token: Address) -> bool {
+        let peg_key = PegKey::TokenPeg(token.clone());
+        let config: PegConfig = env
+            .storage().persistent()
+            .get(&peg_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::TokenNotPegged));
+        if !Self::is_whitelisted(env.clone(), token.clone()) {
+            panic_with_error!(&env, Error::TokenNotWhitelisted);
+        }
+        let price_data = match peg::PegOracleClient::new(&env, &config.oracle)
+            .try_lastprice(&token, &config.quote)
+        {
+            Ok(Ok(Some(p))) if p.price > 0 => p,
+            _ => panic_with_error!(&env, Error::OraclePriceUnavailable),
+        };
+        let age = env.ledger().timestamp().saturating_sub(price_data.timestamp);
+        if age > config.max_price_age_secs {
+            panic_with_error!(&env, Error::OraclePriceStale);
+        }
+        env.storage().persistent().extend_ttl(&peg_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        if !peg::is_depegged(price_data.price, config.target_price, config.max_deviation_bps) {
+            return false;
+        }
+
+        let record_key = DataKey::SuspensionRecord(token.clone());
+        let existing: Option<SuspensionRecord> = env.storage().persistent().get(&record_key);
+        if existing.map(|r| r.expiry_ledger == peg::DEPEG_SUSPENSION_EXPIRY).unwrap_or(false) {
+            // Already suspended by an earlier check; waits for the admin.
+            return true;
+        }
+        // Any shorter (timed or guardian) suspension is replaced by one that
+        // only the admin can lift.
+        let current_ledger = env.ledger().sequence();
+        let reason_hash: BytesN<32> = env
+            .crypto()
+            .sha256(&Bytes::from_slice(&env, b"ahjoor:depeg"))
+            .to_bytes();
+        env.storage().persistent().set(
+            &record_key,
+            &SuspensionRecord {
+                expiry_ledger: peg::DEPEG_SUSPENSION_EXPIRY,
+                reason_hash: reason_hash.clone(),
+            },
+        );
+        env.storage().persistent().extend_ttl(&record_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Self::add_to_suspension_history(
+            &env,
+            &token,
+            SuspensionHistoryEntry {
+                start_ledger: current_ledger,
+                expiry_ledger: peg::DEPEG_SUSPENSION_EXPIRY,
+                reason_hash: reason_hash.clone(),
+                actor: SuspensionActor::DepegMonitor,
+                suspended_by: env.current_contract_address(),
+            },
+        );
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        peg::TokenDepegged {
+            token: token.clone(),
+            price: price_data.price,
+            target_price: config.target_price,
+            deviation_bps: peg::deviation_bps(price_data.price, config.target_price),
+            max_deviation_bps: config.max_deviation_bps,
+        }
+        .publish(&env);
+        events::emit_token_suspended(&env, token, peg::DEPEG_SUSPENSION_EXPIRY, reason_hash);
+        true
     }
 
     fn apply_suspension(
@@ -2369,6 +2534,12 @@ impl TokenWhitelistContract {
                 panic!("InsufficientProposerStake");
             }
         }
+        // #1299: collect the non-refundable application fee, if configured.
+        let fee_paid: Option<ListingFeeConfig> = Self::get_listing_fee(env.clone())
+            .filter(|fee| !(is_curator && fee.curators_exempt));
+        if let Some(fee) = &fee_paid {
+            token::Client::new(&env, &fee.token).transfer(&proposer, &fee.treasury, &fee.amount);
+        }
         let voting_window: u32 = env
             .storage().instance()
             .get(&DataKey::VotingWindowLedgers)
@@ -2401,8 +2572,68 @@ impl TokenWhitelistContract {
             env.storage().persistent().set(&sponsor_key, &proposer);
             env.storage().persistent().extend_ttl(&sponsor_key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
         }
+        if let Some(fee) = fee_paid {
+            listing_fee::ListingFeeCollected {
+                proposal_id,
+                proposer: proposer.clone(),
+                token: fee.token,
+                amount: fee.amount,
+                treasury: fee.treasury,
+            }
+            .publish(&env);
+        }
         events::emit_listing_proposed(&env, proposal_id, token, proposer);
         proposal_id
+    }
+
+    // ==================== LISTING APPLICATION FEE (#1299) ====================
+
+    /// Admin: charge `amount` of `fee_token` to open a listing proposal,
+    /// forwarded to `treasury`. With `curators_exempt`, curators propose
+    /// without paying. Replaces any previous fee; applies to proposals
+    /// created afterwards.
+    pub fn set_listing_fee(
+        env: Env,
+        admin: Address,
+        fee_token: Address,
+        amount: i128,
+        treasury: Address,
+        curators_exempt: bool,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        if amount <= 0 || treasury == env.current_contract_address() {
+            panic_with_error!(&env, Error::InvalidListingFee);
+        }
+        let config = ListingFeeConfig {
+            token: fee_token.clone(),
+            amount,
+            treasury: treasury.clone(),
+            curators_exempt,
+        };
+        env.storage().instance().set(&ListingFeeKey::ListingFeeConfig, &config);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        listing_fee::ListingFeeSet {
+            token: fee_token,
+            amount,
+            treasury,
+            curators_exempt,
+        }
+        .publish(&env);
+    }
+
+    /// Admin: stop charging a listing fee.
+    pub fn clear_listing_fee(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        env.storage().instance().remove(&ListingFeeKey::ListingFeeConfig);
+        env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        listing_fee::ListingFeeCleared { admin }.publish(&env);
+    }
+
+    /// The listing fee configuration, or `None` when no fee is charged.
+    pub fn get_listing_fee(env: Env) -> Option<ListingFeeConfig> {
+        env.storage().instance().get(&ListingFeeKey::ListingFeeConfig)
     }
 
     pub fn vote_listing(env: Env, voter: Address, proposal_id: u32, approve: bool, weight: i128) {
