@@ -172,3 +172,29 @@ fn test_create_payment_skips_kyb_when_not_required() {
     let payment = s.client.get_payment(&payment_id);
     assert_eq!(payment.amount, 1000);
 }
+
+// ─── #1332: KYB status transitions ──────────────────────────────────────────
+
+#[test]
+fn test_kyb_status_tracks_revocation_and_renewal() {
+    let s = setup();
+    let jurisdiction = String::from_str(&s.env, "NG");
+    assert!(!s.client.get_merchant_kyb_status(&s.merchant).verified);
+
+    s.client
+        .set_merchant_kyb(&s.admin, &s.merchant, &hash(&s.env, 1), &1_000, &jurisdiction);
+    assert!(s.client.get_merchant_kyb_status(&s.merchant).verified);
+
+    s.client.revoke_merchant_kyb(&s.admin, &s.merchant);
+    let status = s.client.get_merchant_kyb_status(&s.merchant);
+    assert!(!status.verified);
+    // The record is kept; only verification is withdrawn.
+    assert_eq!(status.expiry_ledger, 1_000);
+    assert_eq!(status.jurisdiction, jurisdiction);
+
+    s.client
+        .set_merchant_kyb(&s.admin, &s.merchant, &hash(&s.env, 2), &2_000, &jurisdiction);
+    let status = s.client.get_merchant_kyb_status(&s.merchant);
+    assert!(status.verified);
+    assert_eq!(status.expiry_ledger, 2_000);
+}
