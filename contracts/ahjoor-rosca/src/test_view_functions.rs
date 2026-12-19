@@ -408,3 +408,17 @@ fn test_fund_goal_reward_pool_accumulates_contributions() {
     assert_eq!(token_client.balance(&admin), 0);
     assert_eq!(token_client.balance(&client.address), 500);
 }
+
+// ─── #1330: set_cycle_bonus / get_cycle_bonus ──────────────────────────────
+
+#[test]
+fn test_cycle_bonus_defaults_to_zero_and_rejects_negative_amount() {
+    let (_env, client, admin, _token, _members) = setup_with_members(3, false, 0);
+    assert_eq!(client.get_cycle_bonus(), 0);
+
+    client.set_cycle_bonus(&admin, &50);
+    assert_eq!(client.get_cycle_bonus(), 50);
+
+    assert!(client.try_set_cycle_bonus(&admin, &-1).is_err());
+    assert_eq!(client.get_cycle_bonus(), 50);
+}
