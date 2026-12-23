@@ -64,3 +64,9 @@ reference docs for the repository, grouped by contract.
 ## `ahjoor-refund`
 
 - [**Merchant Reserve Fund in ahjoor-refund**](reserve-fund.md) — Reserve requirements as a ratio of merchant payment volume, reserve deposits and withdrawals, and how approved refunds draw on the reserve.
+
+---
+
+## `ahjoor-pause-registry`
+
+- [**Protocol-Wide Emergency Pause Registry**](pause-registry.md) — Guardians and separate pause/resume thresholds, `pause_all`/`resume_all`, automatic pause expiry and re-confirmation, scoped pauses, the pause history view, and how each contract consults the registry and what stays callable while paused.
