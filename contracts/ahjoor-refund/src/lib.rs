@@ -85,6 +85,12 @@ mod payment_contract {
         fn get_payment(env: Env, payment_id: u32) -> Payment;
         fn get_customer_payments(env: Env, customer: Address) -> Vec<u32>;
         fn get_invoice_hash(env: Env, payment_id: u32) -> Option<BytesN<32>>;
+        fn get_merchant_payments_in_range(
+            env: Env,
+            merchant: Address,
+            from_ledger: u32,
+            to_ledger: u32,
+        ) -> u32;
         fn get_subscription_prorated_refund(env: Env, subscription_id: u32) -> (Address, i128);
     }
 }
@@ -232,8 +238,6 @@ pub enum DataKey {
     RefundFeeBps,
     /// Fee recipient address (Issue #160)
     FeeRecipient,
-    /// Optional `ahjoor-treasury` address; when set, refund processing fees go here (#1274)
-    Treasury,
     /// Index: (merchant, reason_code) → Vec<u32> of refund IDs (#157)
     ReasonCodeRefunds(Address, u32),
     /// Count of refunds per (merchant, reason_code) (#157)
@@ -465,6 +469,43 @@ pub enum DataKey3 {
     StoreCreditConversionDefault(Address),
     /// #1278: Per-voucher opt-in keyed by (merchant, customer).
     StoreCreditConversionOptIn(Address, Address),
+    /// Optional `ahjoor-treasury` address; when set, refund processing fees go here (#1274)
+    Treasury,
+    /// #1283: Max total a delegate may approve in a rolling 24h window: (merchant, delegate) → i128.
+    /// Absent = no daily cap.
+    DelegateDailyCap(Address, Address),
+    /// #1283: Delegate approvals inside the rolling window: (merchant, delegate) → Vec<(ledger timestamp, amount)>.
+    DelegateDailyApprovals(Address, Address),
+    /// #1277: Customer evidence items a merchant requires before approving a
+    /// refund with the given reason code: (merchant, reason_code) → count.
+    /// Absent = no evidence required.
+    EvidenceRequirement(Address, u32),
+    /// #1277: Evidence hashes the customer submitted for a refund.
+    CustomerEvidence(u32),
+    /// #1282: Admin-configured appeal fee: (token, amount). Absent or amount 0 = no fee.
+    AppealFee,
+    /// #1282: Appeal fee paid for one refund: (token, amount). Removed once the appeal is resolved.
+    AppealFeePaid(u32),
+    /// #1280: Shipping amount charged on a payment, recorded by its merchant.
+    PaymentShippingAmount(u32),
+    /// #1280: Merchant policy: shipping on its payments is non-refundable.
+    ShippingNonRefundable(Address),
+}
+
+/// Quote for refunding part of a payment, with merchant-withheld shipping excluded.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundQuote {
+    /// Amount the customer asked to refund.
+    pub requested_amount: i128,
+    /// Shipping amount recorded on the payment (0 if none).
+    pub shipping_amount: i128,
+    /// Shipping withheld from refunds by the merchant policy (0 if refundable).
+    pub shipping_excluded: i128,
+    /// Maximum still refundable: payment amount minus excluded shipping and prior refunds.
+    pub refundable_remaining: i128,
+    /// Amount a refund request for `requested_amount` would be capped to.
+    pub quoted_amount: i128,
 }
 
 /// #1283: Typed errors returned by the refund contract.
@@ -2266,7 +2307,7 @@ impl AhjoorRefundContract {
     }
 
     /// #1278: Merchant opts all of its store credit into expiry conversion (or out).
-    pub fn set_store_credit_conversion_default(env: Env, merchant: Address, enabled: bool) {
+    pub fn set_credit_conversion_default(env: Env, merchant: Address, enabled: bool) {
         Self::require_not_paused(&env);
         merchant.require_auth();
 
@@ -4656,7 +4697,7 @@ impl AhjoorRefundContract {
 
     /// Get the optional treasury address that receives refund processing fees.
     pub fn get_treasury(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::Treasury)
+        env.storage().instance().get(&DataKey3::Treasury)
     }
 
     /// #1274: Admin: set (or clear) the `ahjoor-treasury` address. When set, refund
@@ -4665,8 +4706,8 @@ impl AhjoorRefundContract {
     pub fn set_treasury(env: Env, admin: Address, treasury: Option<Address>) {
         Self::require_admin(&env, &admin);
         match treasury {
-            Some(t) => env.storage().instance().set(&DataKey::Treasury, &t),
-            None => env.storage().instance().remove(&DataKey::Treasury),
+            Some(t) => env.storage().instance().set(&DataKey3::Treasury, &t),
+            None => env.storage().instance().remove(&DataKey3::Treasury),
         }
     }
 
@@ -5337,7 +5378,7 @@ impl AhjoorRefundContract {
     fn processing_fee_destination(env: &Env) -> Option<Address> {
         env.storage()
             .instance()
-            .get::<DataKey, Address>(&DataKey::Treasury)
+            .get::<DataKey3, Address>(&DataKey3::Treasury)
             .or_else(|| {
                 env.storage()
                     .instance()

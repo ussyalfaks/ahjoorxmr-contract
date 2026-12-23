@@ -405,6 +405,12 @@ pub enum ExtError4 {
     InvalidAdminCommission = 192,
     /// The admin commission exceeds the protocol maximum.
     AdminCommissionExceedsMaximum = 193,
+    // ── Credit-Scored Insurance (#1291) ─────────────────────────────────────────
+    /// Bands are not strictly ascending by `min_score`, too many, or have a zero/oversized
+    /// multiplier.
+    InvalidInsuranceBands = 194,
+    /// Base insurance contribution rate is above 100% (10_000 bps).
+    InvalidInsuranceRate = 195,
 }
 
 /// Extension error codes 300+ — proposal spam controls and admin rotation.

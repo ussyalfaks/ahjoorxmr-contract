@@ -47,7 +47,7 @@ fn test_default_cap_rejects_dispute_past_limit() {
     let customer = Address::generate(&env);
     let merchant = Address::generate(&env);
 
-    assert_eq!(client.get_max_open_disputes_per_customer(), 5);
+    assert_eq!(client.get_max_customer_disputes(), 5);
 
     for _ in 0..5 {
         let pid = new_payment(&env, &client, &token_addr, &customer, &merchant);
@@ -68,8 +68,8 @@ fn test_admin_configured_cap_is_enforced() {
     let customer = Address::generate(&env);
     let merchant = Address::generate(&env);
 
-    client.set_max_open_disputes_per_customer(&admin, &2);
-    assert_eq!(client.get_max_open_disputes_per_customer(), 2);
+    client.set_max_customer_disputes(&admin, &2);
+    assert_eq!(client.get_max_customer_disputes(), 2);
 
     for _ in 0..2 {
         let pid = new_payment(&env, &client, &token_addr, &customer, &merchant);
@@ -87,7 +87,7 @@ fn test_resolution_decreases_open_count_and_frees_slot() {
     let customer = Address::generate(&env);
     let merchant = Address::generate(&env);
 
-    client.set_max_open_disputes_per_customer(&admin, &1);
+    client.set_max_customer_disputes(&admin, &1);
 
     let pid_1 = new_payment(&env, &client, &token_addr, &customer, &merchant);
     client.dispute_payment(&customer, &pid_1, &reason(&env));
@@ -111,7 +111,7 @@ fn test_cap_is_scoped_per_customer() {
     let customer_b = Address::generate(&env);
     let merchant = Address::generate(&env);
 
-    client.set_max_open_disputes_per_customer(&admin, &1);
+    client.set_max_customer_disputes(&admin, &1);
 
     let pid_a = new_payment(&env, &client, &token_addr, &customer_a, &merchant);
     client.dispute_payment(&customer_a, &pid_a, &reason(&env));
@@ -127,7 +127,7 @@ fn test_cap_is_scoped_per_customer() {
 #[should_panic(expected = "Max open disputes must be positive")]
 fn test_set_max_open_disputes_rejects_zero() {
     let (_env, client, admin, _token_addr) = setup();
-    client.set_max_open_disputes_per_customer(&admin, &0);
+    client.set_max_customer_disputes(&admin, &0);
 }
 
 #[test]
@@ -135,5 +135,5 @@ fn test_set_max_open_disputes_rejects_zero() {
 fn test_set_max_open_disputes_rejects_non_admin() {
     let (env, client, _admin, _token_addr) = setup();
     let not_admin = Address::generate(&env);
-    client.set_max_open_disputes_per_customer(&not_admin, &3);
+    client.set_max_customer_disputes(&not_admin, &3);
 }

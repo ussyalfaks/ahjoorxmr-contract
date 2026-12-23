@@ -439,6 +439,16 @@ pub enum EscrowErrorExt6 {
     EvidenceResponseDeadlinePassed = 8,
     /// The response deadline has not passed yet, so the request cannot expire.
     EvidenceResponseDeadlineNotPassed = 9,
+    /// #1248: Only the admin may configure the swap router.
+    OnlyAdminCanSetSwapRouter = 10,
+    /// #1248: Max swap slippage must be between 0 and 10 000 bps.
+    SwapSlippageBpsOutOfRange = 11,
+    /// #1248: Only the escrow's seller may set its preferred payout token.
+    OnlySellerCanSetPayoutToken = 12,
+    /// #1248: The preferred payout token's swap pair is not allowlisted in the token whitelist.
+    PayoutTokenSwapPairNotAllowed = 13,
+    /// #1247: Only the admin may configure the fee treasury.
+    OnlyAdminCanSetFeeTreasury = 14,
 }
 
 /// #1256: Error codes for buyer-required minimum seller ratings.
@@ -449,6 +459,41 @@ pub enum EscrowErrorExt7 {
     SellerRatingBelowMinimum = 1,
     /// The seller has no ratings and the buyer did not allow unrated sellers.
     UnratedSellerNotAllowed = 2,
+}
+
+/// Upfront advance (#1260), force-majeure hold (#1253) and multi-asset
+/// dispute (#1249) error codes. Split out because `EscrowErrorExt5` is at
+/// Soroban's 50-case limit.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum EscrowErrorExt8 {
+    /// Upfront advance: advance_bps exceeds the admin maximum (or is >= 10_000).
+    AdvanceBpsExceedsMaximum = 1,
+    /// Upfront advance: only the seller may accept the escrow.
+    OnlySellerCanAcceptEscrow = 2,
+    /// Upfront advance: escrow was created without an advance.
+    NoAdvanceConfigured = 3,
+    /// Upfront advance: the advance has already been released to the seller.
+    AdvanceAlreadyReleased = 4,
+    /// A force-majeure hold is already active on this escrow.
+    ForceMajeureHoldAlreadyActive = 5,
+    /// No force-majeure hold is active on this escrow.
+    NoActiveForceMajeureHold = 6,
+    /// Only the escrow's buyer or seller may end a force-majeure hold.
+    OnlyBuyerOrSellerCanEndForceMajeureHold = 7,
+    /// Only the escrow's own buyer and seller may place a force-majeure hold.
+    OnlyEscrowPartiesCanPlaceForceMajeureHold = 8,
+    /// Deadlines cannot be changed while the escrow is on a force-majeure hold.
+    CannotChangeDeadlineWhileOnForceMajeureHold = 9,
+    /// Multi-asset escrow: a partial release must be between 1 and 10 000 bps.
+    MultiAssetReleaseBpsOutOfRange = 10,
+    /// Multi-asset escrow: the escrow is not in the Disputed status required for resolution.
+    MultiAssetEscrowNotDisputed = 11,
+    /// Multi-asset escrow: only the buyer or one of the sellers may dispute the escrow.
+    OnlyBuyerOrSellerCanDisputeMultiAssetEscrow = 12,
+    /// Multi-asset escrow: only the arbiter may resolve a dispute on the escrow.
+    OnlyArbiterCanResolveMultiAssetDispute = 13,
 }
 
 /// #977: Mutual settlement offer for a disputed escrow.
@@ -1161,6 +1206,28 @@ pub enum DataKey3 {
     BuyerOpenDisputeCount(Address),
     /// #1254: Instance: per-token protocol fee override (bps). Absent = global fee applies.
     TokenProtocolFeeBps(Address),
+    /// Upfront advance: buyer-chosen advance (bps of escrow amount) per escrow
+    EscrowAdvanceBps(u32),
+    /// Upfront advance: amount already released to the seller on acceptance per escrow
+    AdvanceReleased(u32),
+    /// Admin-configurable cap on the buyer-chosen advance (bps). Default: 5 000.
+    MaxAdvanceBps,
+    /// Active mutual force-majeure hold per escrow (escrow_id → ForceMajeureHold)
+    ForceMajeureHold(u32),
+    /// Admin-configurable cap (seconds) on the length of a single force-majeure hold.
+    MaxForceMajeureHoldSeconds,
+    /// #1247: Instance: ahjoor-treasury contract that receives protocol fees. Absent = fees accrue for `withdraw_fees`.
+    FeeTreasury,
+    /// #1248: Instance: DEX router used to swap release payouts into a seller's preferred token.
+    SwapRouter,
+    /// #1248: Instance: max slippage (bps) tolerated on a release swap. 0 (default) requires no slippage.
+    MaxSwapSlippageBps,
+    /// #1248: escrow_id -> seller's preferred payout token (absent = pay the escrow token).
+    PreferredPayoutToken(u32),
+    /// #1259: latest arbiter evidence request per escrow (escrow_id -> EvidenceRequest)
+    EvidenceRequest(u32),
+    /// #1259: evidence request counter per escrow
+    EvidenceRequestCounter(u32),
 }
 
 /// #1257: A reputation tier for protocol fee discounts. A buyer whose registry
@@ -4808,7 +4875,7 @@ impl AhjoorEscrowContract {
     pub fn set_max_advance_bps(env: Env, admin: Address, bps: u32) {
         Self::require_admin(&env, &admin);
         if bps >= 10_000 {
-            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+            panic_with_error!(&env, EscrowErrorExt8::AdvanceBpsExceedsMaximum);
         }
         env.storage().instance().set(&DataKey3::MaxAdvanceBps, &bps);
         env.storage()
@@ -4839,7 +4906,7 @@ impl AhjoorEscrowContract {
         buyer.require_auth();
 
         if advance_bps > Self::max_advance_bps(&env) {
-            panic_with_error!(&env, EscrowErrorExt5::AdvanceBpsExceedsMaximum);
+            panic_with_error!(&env, EscrowErrorExt8::AdvanceBpsExceedsMaximum);
         }
 
         let escrow_id = Self::create_escrow_core(&env, &buyer, request);
@@ -4870,7 +4937,7 @@ impl AhjoorEscrowContract {
             .expect("Escrow not found");
 
         if escrow.seller != seller {
-            panic_with_error!(&env, EscrowErrorExt5::OnlySellerCanAcceptEscrow);
+            panic_with_error!(&env, EscrowErrorExt8::OnlySellerCanAcceptEscrow);
         }
         if !Self::is_open_escrow_status(escrow.status) {
             panic_with_error!(&env, EscrowError::EscrowIsNotActive);
@@ -4883,14 +4950,14 @@ impl AhjoorEscrowContract {
             .get(&DataKey3::EscrowAdvanceBps(escrow_id))
             .unwrap_or(0);
         if advance_bps == 0 {
-            panic_with_error!(&env, EscrowErrorExt5::NoAdvanceConfigured);
+            panic_with_error!(&env, EscrowErrorExt8::NoAdvanceConfigured);
         }
         if env
             .storage()
             .persistent()
             .has(&DataKey3::AdvanceReleased(escrow_id))
         {
-            panic_with_error!(&env, EscrowErrorExt5::AdvanceAlreadyReleased);
+            panic_with_error!(&env, EscrowErrorExt8::AdvanceAlreadyReleased);
         }
 
         let advance = (escrow.amount as u128 * advance_bps as u128 / 10_000) as i128;
@@ -5228,7 +5295,7 @@ impl AhjoorEscrowContract {
     /// #1257: Admin sets the reputation fee discount tiers. An empty list disables
     /// discounts. `min_score` must be within `0..=10_000` and `discount_bps` within
     /// `0..=10_000`.
-    pub fn set_reputation_fee_discount_tiers(
+    pub fn set_rep_fee_discount_tiers(
         env: Env,
         admin: Address,
         tiers: Vec<RepFeeDiscountTier>,
@@ -5247,7 +5314,7 @@ impl AhjoorEscrowContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
-    pub fn get_reputation_fee_discount_tiers(env: Env) -> Vec<RepFeeDiscountTier> {
+    pub fn get_rep_fee_discount_tiers(env: Env) -> Vec<RepFeeDiscountTier> {
         env.storage()
             .instance()
             .get(&DataKey3::RepFeeDiscountTiers)
@@ -7237,17 +7304,6 @@ impl AhjoorEscrowContract {
 
     pub fn get_pause_registry(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey3::PauseRegistry)
-    }
-
-    /// Admin: set (or clear) the optional `ahjoor-common` reputation registry.
-    /// Once set, each dispute outcome is reported to it on a best-effort basis.
-    pub fn set_reputation_registry(env: Env, admin: Address, registry: Option<Address>) {
-        Self::require_admin(&env, &admin);
-        reputation::set_registry(&env, &registry);
-    }
-
-    pub fn get_reputation_registry(env: Env) -> Option<Address> {
-        reputation::registry(&env)
     }
 
     pub fn get_pause_reason(env: Env) -> String {
@@ -9931,7 +9987,7 @@ impl AhjoorEscrowContract {
             .expect("Escrow not found");
 
         if buyer != escrow.buyer || seller != escrow.seller {
-            panic_with_error!(&env, EscrowErrorExt5::OnlyEscrowPartiesCanPlaceForceMajeureHold);
+            panic_with_error!(&env, EscrowErrorExt8::OnlyEscrowPartiesCanPlaceForceMajeureHold);
         }
         if Self::is_terminal_escrow_status(escrow.status) {
             panic_with_error!(&env, EscrowErrorExt::EscrowAlreadyTerminal);
@@ -9941,7 +9997,7 @@ impl AhjoorEscrowContract {
             .persistent()
             .has(&DataKey3::ForceMajeureHold(escrow_id))
         {
-            panic_with_error!(&env, EscrowErrorExt5::ForceMajeureHoldAlreadyActive);
+            panic_with_error!(&env, EscrowErrorExt8::ForceMajeureHoldAlreadyActive);
         }
 
         let max_hold: u64 = env
@@ -9986,7 +10042,7 @@ impl AhjoorEscrowContract {
             .expect("Escrow not found");
 
         if caller != escrow.buyer && caller != escrow.seller {
-            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanEndForceMajeureHold);
+            panic_with_error!(&env, EscrowErrorExt8::OnlyBuyerOrSellerCanEndForceMajeureHold);
         }
 
         if !env
@@ -9994,7 +10050,7 @@ impl AhjoorEscrowContract {
             .persistent()
             .has(&DataKey3::ForceMajeureHold(escrow_id))
         {
-            panic_with_error!(&env, EscrowErrorExt5::NoActiveForceMajeureHold);
+            panic_with_error!(&env, EscrowErrorExt8::NoActiveForceMajeureHold);
         }
 
         let held = Self::force_majeure_held_seconds(&env, escrow_id);
@@ -10935,7 +10991,7 @@ impl AhjoorEscrowContract {
             .persistent()
             .has(&DataKey3::ForceMajeureHold(escrow_id))
         {
-            panic_with_error!(env, EscrowErrorExt5::CannotChangeDeadlineWhileOnForceMajeureHold);
+            panic_with_error!(env, EscrowErrorExt8::CannotChangeDeadlineWhileOnForceMajeureHold);
         }
     }
 
@@ -12758,7 +12814,7 @@ impl AhjoorEscrowContract {
             panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrArbiterCanReleaseMultiAssetEscrow);
         }
         if release_bps == 0 || release_bps > 10_000 {
-            panic_with_error!(&env, EscrowErrorExt5::MultiAssetReleaseBpsOutOfRange);
+            panic_with_error!(&env, EscrowErrorExt8::MultiAssetReleaseBpsOutOfRange);
         }
 
         let mut fully_paid = true;
@@ -12818,12 +12874,12 @@ impl AhjoorEscrowContract {
             }
         }
         if !is_party {
-            panic_with_error!(&env, EscrowErrorExt5::OnlyBuyerOrSellerCanDisputeMultiAssetEscrow);
+            panic_with_error!(&env, EscrowErrorExt8::OnlyBuyerOrSellerCanDisputeMultiAssetEscrow);
         }
 
         let old_status = escrow.status;
         escrow.status = EscrowStatus::Disputed;
-        Self::update_dispute_count(&env, old_status, escrow.status);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
 
         env.storage()
             .persistent()
@@ -12865,10 +12921,10 @@ impl AhjoorEscrowContract {
             .expect("Multi-asset escrow not found");
 
         if escrow.status != EscrowStatus::Disputed {
-            panic_with_error!(&env, EscrowErrorExt5::MultiAssetEscrowNotDisputed);
+            panic_with_error!(&env, EscrowErrorExt8::MultiAssetEscrowNotDisputed);
         }
         if arbiter != escrow.arbiter {
-            panic_with_error!(&env, EscrowErrorExt5::OnlyArbiterCanResolveMultiAssetDispute);
+            panic_with_error!(&env, EscrowErrorExt8::OnlyArbiterCanResolveMultiAssetDispute);
         }
 
         for i in 0..escrow.assets.len() {
@@ -12888,7 +12944,7 @@ impl AhjoorEscrowContract {
 
         let old_status = escrow.status;
         escrow.status = EscrowStatus::Resolved;
-        Self::update_dispute_count(&env, old_status, escrow.status);
+        Self::update_dispute_count(&env, &escrow.buyer, old_status, escrow.status);
 
         env.storage()
             .persistent()

@@ -2219,13 +2219,13 @@ pub fn emit_multi_asset_escrow_refunded(e: &Env, escrow_id: u32, asset_count: u3
 /// Event: A basis-point share of every asset in a multi-asset escrow released to its seller(s).
 #[contractevent]
 #[derive(Clone, Debug)]
-pub struct MultiAssetEscrowPartiallyReleased {
+pub struct MultiAssetPartiallyReleased {
     pub escrow_id: u32,
     pub release_bps: u32,
 }
 
 pub fn emit_multi_asset_escrow_partially_released(e: &Env, escrow_id: u32, release_bps: u32) {
-    MultiAssetEscrowPartiallyReleased {
+    MultiAssetPartiallyReleased {
         escrow_id,
         release_bps,
     }

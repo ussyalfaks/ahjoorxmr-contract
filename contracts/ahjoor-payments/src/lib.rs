@@ -379,6 +379,8 @@ pub enum ExtError2 {
     NotAdmin = 123,
     /// Reusable payment request: this payment would exceed its total amount cap.
     PaymentRequestCapExceeded = 124,
+    /// Customer already has the maximum number of open disputes (#1271).
+    DisputeCapExceeded = 125,
 }
 
 /// Per-merchant withdrawal rate limit config (#231).
@@ -882,10 +884,16 @@ pub struct SubscriptionPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanType {
     Fixed,
-    Metered {
-        unit_price: i128,
-        cap_per_period: i128,
-    },
+    Metered(MeteredTerms),
+}
+
+/// Price terms of a `PlanType::Metered` subscription (#1158). A struct because
+/// `#[contracttype]` enums cannot have named-field variants.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteredTerms {
+    pub unit_price: i128,
+    pub cap_per_period: i128,
 }
 
 /// Current metered usage for a subscription period (#1158).
@@ -1219,8 +1227,6 @@ pub enum DataKey {
     FeeBps,
     /// Address that receives protocol fees
     FeeRecipient,
-    /// Optional ahjoor-treasury address; when set, protocol fees route here instead
-    Treasury,
     /// Volume-based fee tiers sorted by min_volume ascending.
     FeeTiers,
     /// Token whitelist contract address
@@ -1236,8 +1242,6 @@ pub enum DataKey {
     MerchantApproved(Address),
     /// Subscription record
     Subscription(u32),
-    /// Ledger timestamp at which a subscription was cancelled (#1281)
-    SubscriptionCancelledAt(u32),
     /// Index: (merchant, reference_hash) → Vec<u32> of payment IDs
     MerchantReference(Address, u32),
     /// Persistent: sha256 receipt hash for a completed payment (#65)
@@ -1322,10 +1326,6 @@ pub enum DataKey2 {
     CustomerBlockEntry(Address, Address),
     /// Persistent: per-merchant revenue dashboard summary (#226)
     MerchantSummary(Address),
-    /// Persistent: number of payments a merchant has created (#1276 period index length)
-    MerchantPaymentLedgerCount(Address),
-    /// Persistent: creation ledger of a merchant's nth payment (0-based, non-decreasing) (#1276)
-    MerchantPaymentLedger(Address, u32),
     // --- #239: Loyalty Points ---
     /// Instance: points earned per 1_000_000 units of payment token
     LoyaltyPointsPerUnit,
@@ -1399,12 +1399,6 @@ pub enum DataKey2 {
     RefundContract,
     /// Persistent: installment payment plan
     PaymentPlan(u32),
-    /// Persistent: customer-purchased gift card keyed by its code hash
-    GiftCard(BytesN<32>),
-    /// Persistent: fundraising campaign keyed by its campaign ID
-    Campaign(BytesN<32>),
-    /// Persistent: a backer's outstanding pledge to a campaign
-    CampaignPledge(BytesN<32>, Address),
 }
 
 /// Customer-purchased gift card for a merchant, redeemable by its holder.
@@ -1597,6 +1591,67 @@ pub enum DataKey4 {
     SubscriptionPlanType(u32),
     /// #1158: Persistent: usage units reported in the current period (absent = 0)
     MeteredUsage(u32),
+    /// #1261: Instance: ahjoor-treasury contract that receives protocol fees.
+    /// (Moved from `DataKey`, which is at the 50-variant limit.)
+    Treasury,
+    /// Persistent: timestamp a subscription was cancelled at.
+    /// (Moved from `DataKey`, which is at the 50-variant limit.)
+    SubscriptionCancelledAt(u32),
+    /// #1276: Persistent: number of payments recorded in a merchant's payment ledger.
+    MerchantPaymentLedgerCount(Address),
+    /// #1276: Persistent: creation ledger of a merchant's n-th payment.
+    MerchantPaymentLedger(Address, u32),
+    /// #1264: Persistent: customer-purchased gift card keyed by its code hash
+    GiftCard(BytesN<32>),
+    /// #1263: Persistent: fundraising campaign keyed by its campaign ID
+    Campaign(BytesN<32>),
+    /// #1263: Persistent: a backer's outstanding pledge to a campaign
+    CampaignPledge(BytesN<32>, Address),
+    /// #1265: Persistent: scheduled plan price change awaiting its notice period (plan_id → PlanPriceChange)
+    PendingPlanPriceChange(u32),
+    /// #1265: Persistent: most recently applied plan price change (plan_id → PlanPriceChange)
+    AppliedPlanPriceChange(u32),
+    /// #1265: Instance: notice period in seconds before a plan price change takes effect
+    PriceChangeNoticeSeconds,
+    /// #1262: Instance: reputation registry that dispute outcomes are reported to.
+    /// Absent = reporting disabled.
+    ReputationRegistry,
+    /// #1262: Persistent: lifetime count of disputes a party (customer or merchant) has lost.
+    DisputesLost(Address),
+    /// #1268: Instance: probation length in seconds for newly approved merchants (absent or 0 = disabled)
+    MerchantProbationLength,
+    /// #1268: Instance: total payment volume allowed during a merchant's probation
+    MerchantProbationVolumeCap,
+    /// #1268: Persistent: probation record for a merchant
+    MerchantProbation(Address),
+    /// #1269: Persistent: bps of each settlement the merchant opted to deposit
+    /// into its ahjoor-refund merchant reserve (absent or 0 = opted out)
+    MerchantReserveContributionBps(Address),
+    /// #1266: Persistent: prepaid periods held for a subscription (subscription_id → SubscriptionPrepayment)
+    SubscriptionPrepay(u32),
+    /// #1266: Persistent: merchant-configured prepay discount in bps (merchant → u32)
+    PrepayDiscountBps(Address),
+}
+
+/// #1265: a subscription plan price change. Used both as the pending (scheduled)
+/// record and as the applied record once `effective_at` has passed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPriceChange {
+    /// Plan amount that takes effect at `effective_at`
+    pub amount: i128,
+    /// Ledger timestamp from which the new amount is charged
+    pub effective_at: u64,
+}
+
+/// Prepaid balance held by the contract for a subscription (prepay feature).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionPrepayment {
+    /// Number of prepaid periods not yet charged
+    pub periods_remaining: u32,
+    /// Token amount still held by the contract for those periods
+    pub balance: i128,
 }
 
 mod price_quotes;
@@ -2857,7 +2912,7 @@ impl AhjoorPaymentsContract {
 
         // #1271: cap concurrent open disputes per customer so one customer cannot lock many merchant payments.
         let open_disputes = Self::get_open_dispute_count(env.clone(), customer.clone());
-        if open_disputes >= Self::get_max_open_disputes_per_customer(env.clone()) {
+        if open_disputes >= Self::get_max_customer_disputes(env.clone()) {
             panic_with_error!(&env, ExtError2::DisputeCapExceeded);
         }
         Self::set_open_dispute_count(&env, &customer, open_disputes + 1);
@@ -3908,7 +3963,7 @@ impl AhjoorPaymentsContract {
     }
 
     /// Admin sets the maximum number of open (Disputed) disputes a single customer may hold (#1271).
-    pub fn set_max_open_disputes_per_customer(env: Env, admin: Address, max: u32) {
+    pub fn set_max_customer_disputes(env: Env, admin: Address, max: u32) {
         Self::require_not_paused(&env);
         admin.require_auth();
         let stored_admin: Address = env
@@ -3965,8 +4020,8 @@ impl AhjoorPaymentsContract {
         }
 
         match treasury {
-            Some(addr) => env.storage().instance().set(&DataKey::Treasury, &addr),
-            None => env.storage().instance().remove(&DataKey::Treasury),
+            Some(addr) => env.storage().instance().set(&DataKey4::Treasury, &addr),
+            None => env.storage().instance().remove(&DataKey4::Treasury),
         }
         env.storage()
             .instance()
@@ -3975,7 +4030,7 @@ impl AhjoorPaymentsContract {
 
     /// Get the configured treasury address, if any.
     pub fn get_treasury(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::Treasury)
+        env.storage().instance().get(&DataKey4::Treasury)
     }
 
     /// Admin updates the fee recipient address.
@@ -5901,7 +5956,7 @@ impl AhjoorPaymentsContract {
     }
 
     /// Current cap on open disputes per customer (#1271).
-    pub fn get_max_open_disputes_per_customer(env: Env) -> u32 {
+    pub fn get_max_customer_disputes(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&DataKey3::MaxOpenDisputesPerCustomer)
@@ -7765,6 +7820,131 @@ impl AhjoorPaymentsContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
+    // --- Metered subscriptions (#1158) ---
+
+    /// Subscriber creates a usage-billed subscription. The merchant reports
+    /// units with `report_usage`; at each period end the charge is
+    /// `units * unit_price`, capped at `cap_per_period`.
+    pub fn create_metered_subscription(
+        env: Env,
+        subscriber: Address,
+        merchant: Address,
+        token: Address,
+        interval_seconds: u64,
+        unit_price: i128,
+        cap_per_period: i128,
+    ) -> u32 {
+        if unit_price <= 0 || cap_per_period <= 0 {
+            panic_with_error!(&env, MeteredError::InvalidMeteredTerms);
+        }
+
+        // `amount` is the per-period maximum, so it is the cap.
+        let sub_id = Self::create_subscription_with_trial(
+            env.clone(),
+            subscriber,
+            merchant,
+            cap_per_period,
+            token,
+            interval_seconds,
+            0,
+            None,
+        );
+
+        let plan_type = PlanType::Metered(MeteredTerms {
+            unit_price,
+            cap_per_period,
+        });
+        env.storage()
+            .persistent()
+            .set(&DataKey4::SubscriptionPlanType(sub_id), &plan_type);
+        env.storage().persistent().extend_ttl(
+            &DataKey4::SubscriptionPlanType(sub_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        sub_id
+    }
+
+    /// Merchant adds `units` of usage to a metered subscription's current period.
+    pub fn report_usage(env: Env, merchant: Address, subscription_id: u32, units: u64) {
+        Self::require_not_paused(&env);
+        merchant.require_auth();
+
+        let sub: Subscription = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Subscription(subscription_id))
+            .expect("Subscription not found");
+        if merchant != sub.merchant {
+            panic_with_error!(&env, MeteredError::NotSubscriptionMerchant);
+        }
+        if Self::get_metered_terms(&env, subscription_id).is_none() {
+            panic_with_error!(&env, MeteredError::NotMeteredSubscription);
+        }
+        if !sub.active {
+            panic_with_error!(&env, MeteredError::SubscriptionCancelled);
+        }
+        if units == 0 {
+            panic_with_error!(&env, MeteredError::InvalidUsageUnits);
+        }
+
+        let previous = Self::get_usage_units(&env, subscription_id);
+        let total_units = previous
+            .checked_add(units)
+            .unwrap_or_else(|| panic_with_error!(&env, MeteredError::UsageOverflow));
+
+        env.storage()
+            .persistent()
+            .set(&DataKey4::MeteredUsage(subscription_id), &total_units);
+        env.storage().persistent().extend_ttl(
+            &DataKey4::MeteredUsage(subscription_id),
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        events::emit_metered_usage_reported(&env, subscription_id, units, total_units);
+    }
+
+    /// Current period usage and the charge that the next period end would take.
+    pub fn get_metered_usage(env: Env, subscription_id: u32) -> MeteredUsage {
+        let (unit_price, cap_per_period) = Self::get_metered_terms(&env, subscription_id)
+            .unwrap_or_else(|| panic_with_error!(&env, MeteredError::NotMeteredSubscription));
+        let units = Self::get_usage_units(&env, subscription_id);
+        MeteredUsage {
+            subscription_id,
+            units,
+            unit_price,
+            cap_per_period,
+            projected_charge: Self::metered_charge(units, unit_price, cap_per_period),
+        }
+    }
+
+    fn get_metered_terms(env: &Env, subscription_id: u32) -> Option<(i128, i128)> {
+        match env
+            .storage()
+            .persistent()
+            .get::<_, PlanType>(&DataKey4::SubscriptionPlanType(subscription_id))
+        {
+            Some(PlanType::Metered(terms)) => Some((terms.unit_price, terms.cap_per_period)),
+            _ => None,
+        }
+    }
+
+    fn get_usage_units(env: &Env, subscription_id: u32) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MeteredUsage(subscription_id))
+            .unwrap_or(0)
+    }
+
+    /// `min(units * unit_price, cap_per_period)`; an overflowing product is past the cap.
+    fn metered_charge(units: u64, unit_price: i128, cap_per_period: i128) -> i128 {
+        i128::from(units)
+            .checked_mul(unit_price)
+            .unwrap_or(i128::MAX)
+            .min(cap_per_period)
+    }
+
     /// Cancel a subscription. Subscriber or merchant can cancel.
     pub fn cancel_subscription(env: Env, caller: Address, subscription_id: u32) {
         Self::require_not_paused(&env);
@@ -7792,7 +7972,7 @@ impl AhjoorPaymentsContract {
 
         // #1281: remember when the subscription was cancelled so the unused
         // part of the current period can be prorated. The first cancellation wins.
-        let cancelled_key = DataKey::SubscriptionCancelledAt(subscription_id);
+        let cancelled_key = DataKey4::SubscriptionCancelledAt(subscription_id);
         if !env.storage().persistent().has(&cancelled_key) {
             env.storage()
                 .persistent()
@@ -7976,7 +8156,7 @@ impl AhjoorPaymentsContract {
         let cancelled_at: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::SubscriptionCancelledAt(subscription_id))
+            .get(&DataKey4::SubscriptionCancelledAt(subscription_id))
             .expect("Subscription not cancelled");
         let amount = Self::unused_period_amount(&sub, cancelled_at);
         (sub.subscriber, amount)
@@ -10416,7 +10596,7 @@ impl AhjoorPaymentsContract {
     fn fee_destination(env: &Env) -> Option<Address> {
         env.storage()
             .instance()
-            .get::<_, Address>(&DataKey::Treasury)
+            .get::<_, Address>(&DataKey4::Treasury)
             .or_else(|| env.storage().instance().get(&DataKey::FeeRecipient))
     }
 
@@ -10914,9 +11094,9 @@ impl AhjoorPaymentsContract {
         Self::save_merchant_stats(env, merchant, &s);
 
         // #1276: Record the creation ledger so period counts can be derived.
-        let count_key = DataKey2::MerchantPaymentLedgerCount(merchant.clone());
+        let count_key = DataKey4::MerchantPaymentLedgerCount(merchant.clone());
         let n: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        let ledger_key = DataKey2::MerchantPaymentLedger(merchant.clone(), n);
+        let ledger_key = DataKey4::MerchantPaymentLedger(merchant.clone(), n);
         env.storage()
             .persistent()
             .set(&ledger_key, &env.ledger().sequence());
@@ -11749,7 +11929,7 @@ impl AhjoorPaymentsContract {
         let total: u32 = env
             .storage()
             .persistent()
-            .get(&DataKey2::MerchantPaymentLedgerCount(merchant.clone()))
+            .get(&DataKey4::MerchantPaymentLedgerCount(merchant.clone()))
             .unwrap_or(0);
         // Creation ledgers are non-decreasing by index, so both bounds are binary searches.
         let lower = Self::merchant_payment_lower_bound(&env, &merchant, total, from_ledger as u64);
@@ -11771,7 +11951,7 @@ impl AhjoorPaymentsContract {
             let ledger: u32 = env
                 .storage()
                 .persistent()
-                .get(&DataKey2::MerchantPaymentLedger(merchant.clone(), mid))
+                .get(&DataKey4::MerchantPaymentLedger(merchant.clone(), mid))
                 .unwrap_or(0);
             if (ledger as u64) < target {
                 lo = mid + 1;

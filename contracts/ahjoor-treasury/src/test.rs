@@ -44,6 +44,16 @@ fn share(recipient: &Address, bps: u32) -> Share {
     }
 }
 
+fn set_distribution_now(s: &Setup, shares: &Vec<Share>) {
+    s.treasury.set_distribution_delay_ledgers(&s.admin, &0);
+    s.treasury.set_distribution(&s.admin, shares);
+    s.treasury.execute_distribution_change();
+}
+
+fn set_ledger(s: &Setup, sequence: u32) {
+    s.env.ledger().with_mut(|l| l.sequence_number = sequence);
+}
+
 #[test]
 fn distribute_splits_by_bps_and_drains() {
     let s = setup();
@@ -93,9 +103,10 @@ fn distribute_without_distribution_fails() {
 fn distribute_empty_balance_fails() {
     let s = setup();
     let a = Address::generate(&s.env);
-    s.treasury
-        .set_distribution(&s.admin, &vec![&s.env, share(&a, 10_000)]);
-    let r = s.treasury.try_distribute(&s.token);
+    set_distribution_now(&s, &vec![&s.env, share(&a, 10_000)]);
+    let r = s
+        .treasury
+        .try_distribute(&s.token, &Address::generate(&s.env));
     assert_eq!(r, Err(Ok(TreasuryError::NothingToDistribute.into())));
 }
 
@@ -381,8 +392,7 @@ fn token_override_used_by_distribute_and_preview() {
     let s = setup();
     let a = Address::generate(&s.env);
     let b = Address::generate(&s.env);
-    s.treasury
-        .set_distribution(&s.admin, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
+    set_distribution_now(&s, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
     s.treasury.set_token_distribution(
         &s.admin,
         &s.token,
@@ -396,7 +406,7 @@ fn token_override_used_by_distribute_and_preview() {
         vec![&s.env, (a.clone(), 200i128), (b.clone(), 800i128)]
     );
 
-    assert_eq!(s.treasury.distribute(&s.token), 1_000);
+    assert_eq!(s.treasury.distribute(&s.token, &Address::generate(&s.env)), 1_000);
     let tok = token::Client::new(&s.env, &s.token);
     assert_eq!(tok.balance(&a), 200);
     assert_eq!(tok.balance(&b), 800);
@@ -411,13 +421,12 @@ fn other_tokens_keep_default_distribution() {
         .env
         .register_stellar_asset_contract_v2(Address::generate(&s.env))
         .address();
-    s.treasury
-        .set_distribution(&s.admin, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
+    set_distribution_now(&s, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
     s.treasury
         .set_token_distribution(&s.admin, &other, &vec![&s.env, share(&a, 10_000)]);
     fund(&s, 1_000);
 
-    s.treasury.distribute(&s.token);
+    s.treasury.distribute(&s.token, &Address::generate(&s.env));
     let tok = token::Client::new(&s.env, &s.token);
     assert_eq!(tok.balance(&a), 500);
     assert_eq!(tok.balance(&b), 500);
@@ -432,7 +441,7 @@ fn token_override_works_without_default() {
     s.treasury
         .set_token_distribution(&s.admin, &s.token, &vec![&s.env, share(&a, 10_000)]);
     fund(&s, 750);
-    assert_eq!(s.treasury.distribute(&s.token), 750);
+    assert_eq!(s.treasury.distribute(&s.token, &Address::generate(&s.env)), 750);
     assert_eq!(token::Client::new(&s.env, &s.token).balance(&a), 750);
 }
 
@@ -441,8 +450,7 @@ fn clearing_override_falls_back_to_default() {
     let s = setup();
     let a = Address::generate(&s.env);
     let b = Address::generate(&s.env);
-    s.treasury
-        .set_distribution(&s.admin, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
+    set_distribution_now(&s, &vec![&s.env, share(&a, 5_000), share(&b, 5_000)]);
     s.treasury
         .set_token_distribution(&s.admin, &s.token, &vec![&s.env, share(&a, 10_000)]);
     s.treasury.clear_token_distribution(&s.admin, &s.token);

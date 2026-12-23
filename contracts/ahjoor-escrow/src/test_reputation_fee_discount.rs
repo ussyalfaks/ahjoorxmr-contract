@@ -79,7 +79,7 @@ fn configure_tiers(s: &TestSetup) {
     tiers.push_back(RepFeeDiscountTier { min_score: 6_000, discount_bps: 10 });
     tiers.push_back(RepFeeDiscountTier { min_score: 8_000, discount_bps: 25 });
     tiers.push_back(RepFeeDiscountTier { min_score: 9_500, discount_bps: 50 });
-    s.client.set_reputation_fee_discount_tiers(&s.admin, &tiers);
+    s.client.set_rep_fee_discount_tiers(&s.admin, &tiers);
     s.client.set_reputation_registry(&s.admin, &Some(s.registry.address.clone()));
 }
 
@@ -143,7 +143,7 @@ fn test_unreachable_registry_falls_back_to_full_fee() {
     let s = setup();
     let mut tiers = Vec::new(&s.env);
     tiers.push_back(RepFeeDiscountTier { min_score: 0, discount_bps: 50 });
-    s.client.set_reputation_fee_discount_tiers(&s.admin, &tiers);
+    s.client.set_rep_fee_discount_tiers(&s.admin, &tiers);
     // An address with no registry contract behind it.
     s.client
         .set_reputation_registry(&s.admin, &Some(Address::generate(&s.env)));
@@ -273,7 +273,7 @@ fn test_admin_can_clear_registry() {
 fn test_tiers_round_trip() {
     let s = setup();
     configure_tiers(&s);
-    let tiers = s.client.get_reputation_fee_discount_tiers();
+    let tiers = s.client.get_rep_fee_discount_tiers();
     assert_eq!(tiers.len(), 3);
     assert_eq!(tiers.get(2).unwrap().min_score, 9_500);
     assert_eq!(tiers.get(2).unwrap().discount_bps, 50);
@@ -286,7 +286,7 @@ fn test_non_admin_cannot_configure_discounts() {
     let tiers: Vec<RepFeeDiscountTier> = Vec::new(&s.env);
     assert!(s
         .client
-        .try_set_reputation_fee_discount_tiers(&stranger, &tiers)
+        .try_set_rep_fee_discount_tiers(&stranger, &tiers)
         .is_err());
     assert!(s
         .client
@@ -301,7 +301,7 @@ fn test_score_above_registry_maximum_rejected() {
     tiers.push_back(RepFeeDiscountTier { min_score: 10_001, discount_bps: 10 });
     assert!(s
         .client
-        .try_set_reputation_fee_discount_tiers(&s.admin, &tiers)
+        .try_set_rep_fee_discount_tiers(&s.admin, &tiers)
         .is_err());
 }
 
@@ -312,6 +312,6 @@ fn test_discount_above_100_percent_rejected() {
     tiers.push_back(RepFeeDiscountTier { min_score: 0, discount_bps: 10_001 });
     assert!(s
         .client
-        .try_set_reputation_fee_discount_tiers(&s.admin, &tiers)
+        .try_set_rep_fee_discount_tiers(&s.admin, &tiers)
         .is_err());
 }

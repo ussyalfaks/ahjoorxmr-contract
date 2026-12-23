@@ -172,7 +172,7 @@ fn test_merchant_wide_opt_in_converts_without_per_voucher_flag() {
     fund_reserve(&s, 500);
     let expiry = issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
     assert!(s
         .refund_client
         .get_store_credit_conversion(&s.merchant, &s.customer));
@@ -205,7 +205,7 @@ fn test_conversion_rejected_before_expiry() {
     fund_reserve(&s, 500);
     issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
 
     let result = s.refund_client.try_convert_expired_store_credit(&s.merchant, &s.customer);
     assert!(result.is_err());
@@ -224,7 +224,7 @@ fn test_insufficient_reserve_defers_conversion_and_retries_after_top_up() {
     fund_reserve(&s, CREDIT_AMOUNT - 1);
     let expiry = issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
     advance_past(&s, expiry);
 
     let paid = s
@@ -265,7 +265,7 @@ fn test_appeal_locked_reserve_is_not_available_for_conversion() {
     fund_reserve(&s, CREDIT_AMOUNT);
     let expiry = issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
 
     // Lock part of the reserve in the env storage as a pending appeal would.
     s.env.as_contract(&s.refund_client.address, || {
@@ -289,7 +289,7 @@ fn test_conversion_twice_is_rejected() {
     fund_reserve(&s, 500);
     let expiry = issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
     advance_past(&s, expiry);
 
     s.refund_client
@@ -305,7 +305,7 @@ fn test_converted_credit_cannot_be_applied() {
     fund_reserve(&s, 500);
     let expiry = issue_voucher(&s);
     s.refund_client
-        .set_store_credit_conversion_default(&s.merchant, &true);
+        .set_credit_conversion_default(&s.merchant, &true);
     advance_past(&s, expiry);
 
     s.refund_client

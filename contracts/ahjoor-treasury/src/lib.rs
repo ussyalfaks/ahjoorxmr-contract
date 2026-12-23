@@ -95,8 +95,27 @@ enum DataKey {
     Admin,
     PendingAdmin,
     Distribution,
+    PendingDistribution,
+    DistributionDelayLedgers,
+    KeeperRewardBps,
+    MinDistributionBalance,
+    DistributionHistory(Address),
     /// Per-token share list overriding the default `Distribution`.
     TokenDistribution(Address),
+}
+
+#[contractevent(topics = ["distribution_proposed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DistributionProposed {
+    pub admin: Address,
+    pub shares: Vec<Share>,
+    pub effective_ledger: u32,
+}
+
+#[contractevent(topics = ["distribution_cancelled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DistributionCancelled {
+    pub admin: Address,
 }
 
 #[contractevent(topics = ["distribution_set"])]
@@ -197,9 +216,65 @@ impl TreasuryContract {
     pub fn set_distribution(env: Env, admin: Address, shares: Vec<Share>) {
         Self::require_admin(&env, &admin);
         Self::validate_shares(&env, &shares);
+        let effective_ledger = env
+            .ledger()
+            .sequence()
+            .saturating_add(Self::get_distribution_delay_ledgers(env.clone()));
+        let pending = PendingDistribution {
+            shares: shares.clone(),
+            effective_ledger,
+        };
         env.storage()
             .instance()
-            .set(&DataKey::Distribution, &shares);
+            .set(&DataKey::PendingDistribution, &pending);
+        Self::bump(&env);
+        DistributionProposed {
+            admin,
+            shares,
+            effective_ledger,
+        }
+        .publish(&env);
+    }
+
+    pub fn get_pending_distribution(env: Env) -> Option<PendingDistribution> {
+        env.storage().instance().get(&DataKey::PendingDistribution)
+    }
+
+    /// Cancels a pending distribution change. Admin only.
+    pub fn cancel_distribution_change(env: Env, admin: Address) {
+        Self::require_admin(&env, &admin);
+        if !env.storage().instance().has(&DataKey::PendingDistribution) {
+            panic_with_error!(&env, TreasuryError::NoPendingDistribution);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDistribution);
+        Self::bump(&env);
+        DistributionCancelled { admin }.publish(&env);
+    }
+
+    /// Alias for `cancel_distribution_change`.
+    pub fn cancel_distribution(env: Env, admin: Address) {
+        Self::cancel_distribution_change(env, admin);
+    }
+
+    /// Applies a pending distribution change once its timelock has elapsed.
+    /// Permissionless: anyone may execute it once ready.
+    pub fn execute_distribution_change(env: Env) {
+        let pending: PendingDistribution = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDistribution)
+            .unwrap_or_else(|| panic_with_error!(&env, TreasuryError::NoPendingDistribution));
+        if env.ledger().sequence() < pending.effective_ledger {
+            panic_with_error!(&env, TreasuryError::DistributionChangeNotReady);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Distribution, &pending.shares);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDistribution);
         Self::bump(&env);
         let admin = Self::get_admin(env.clone());
         DistributionSet {
@@ -266,11 +341,61 @@ impl TreasuryContract {
         Self::effective_shares(&env, &token).unwrap_or_else(|| Vec::new(&env))
     }
 
-    /// Permissionless: pays out the treasury's entire balance of `token`
-    /// according to the token's override, or the default distribution. Returns the amount paid out.
-    /// No auth needed: funds can only ever move to the admin-configured
-    /// recipients.
-    pub fn distribute(env: Env, token: Address) -> i128 {
+    /// Admin sets the keeper reward (bps of the distributed balance) paid to
+    /// the caller of `distribute`. 0 disables the reward. Bounded by
+    /// `MAX_KEEPER_REWARD_BPS`.
+    pub fn set_keeper_reward_bps(env: Env, admin: Address, bps: u32) {
+        Self::require_admin(&env, &admin);
+        if bps > MAX_KEEPER_REWARD_BPS {
+            panic_with_error!(&env, TreasuryError::KeeperRewardBpsExceedsMaximum);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::KeeperRewardBps, &bps);
+        Self::bump(&env);
+    }
+
+    pub fn get_keeper_reward_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::KeeperRewardBps)
+            .unwrap_or(DEFAULT_KEEPER_REWARD_BPS)
+    }
+
+    /// Minimum balance threshold below which `distribute` is a no-op.
+    pub fn set_min_distribution_balance(env: Env, admin: Address, min_balance: i128) {
+        Self::require_admin(&env, &admin);
+        if min_balance < 0 {
+            panic_with_error!(&env, TreasuryError::InvalidMinimumBalance);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinDistributionBalance, &min_balance);
+        Self::bump(&env);
+    }
+
+    pub fn get_min_distribution_balance(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinDistributionBalance)
+            .unwrap_or(0)
+    }
+
+    /// Alias for `set_min_distribution_balance`.
+    pub fn set_min_distribute_balance(env: Env, admin: Address, min_balance: i128) {
+        Self::set_min_distribution_balance(env, admin, min_balance);
+    }
+
+    /// Alias for `get_min_distribution_balance`.
+    pub fn get_min_distribute_balance(env: Env) -> i128 {
+        Self::get_min_distribution_balance(env)
+    }
+
+    /// Permissionless: pays the keeper reward (if configured) to `caller`
+    /// first, then pays out the rest of the treasury's balance of `token`
+    /// according to the configured distribution. Returns the amount paid out,
+    /// or 0 when below the configured minimum balance threshold.
+    pub fn distribute(env: Env, token: Address, caller: Address) -> i128 {
         let shares: Vec<Share> = Self::effective_shares(&env, &token)
             .unwrap_or_else(|| panic_with_error!(&env, TreasuryError::DistributionNotSet));
 

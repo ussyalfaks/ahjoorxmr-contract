@@ -92,6 +92,21 @@ pub enum Error {
     OraclePriceUnavailable = 28,
     /// #1301: The oracle price is older than the peg's max price age.
     OraclePriceStale = 29,
+    /// #1300: Max oracle price age must be greater than zero.
+    InvalidMaxPriceAge = 30,
+    /// #1302: Listing review period must be greater than zero.
+    InvalidReviewPeriod = 31,
+    /// #1302: Token has no listing review period configured.
+    ReviewPeriodNotSet = 32,
+    /// #1304: Clawback-enabled asset listed without the explicit opt-in.
+    ClawbackOptInRequired = 33,
+    /// #1304: Issuer flags are not a valid Stellar combination
+    /// (clawback requires auth-revocable).
+    InvalidAssetFlags = 34,
+    /// #1304: Declared AUTH_REQUIRED flag disagrees with what the SAC reports.
+    AssetFlagsMismatch = 35,
+    /// The pause registry reports the protocol (or this contract) as paused.
+    ProtocolPaused = 36,
 }
 
 #[contracttype]
